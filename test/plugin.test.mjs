@@ -865,3 +865,583 @@ test("[R2-#6] duplicate block atom token degrades to empty string and materializ
   const out = internals.materializeTokensAsText("A={{ref1}} B={{ref2}}", [ref1, ref2]);
   assert.equal(out, "A=literal-{{ref2}} B=SECOND");
 });
+
+test("auto-predict next-turn state machine gates on assistant completion, empty composer, visibility, and dedup", () => {
+  const internals = loadPluginInternals();
+
+  function makeMockChatSurface({ messages = [], generating = false } = {}) {
+    const scope = {
+      querySelectorAll(sel) {
+        if (sel !== "[data-message-role]") return [];
+        return messages.map((m) => ({
+          getAttribute(attr) {
+            if (attr === "data-message-role") return m.role;
+            if (attr === "data-message-id") return m.id || "";
+            return null;
+          },
+          querySelector() {
+            return null;
+          },
+          innerText: m.text || "",
+          textContent: m.text || "",
+        }));
+      },
+    };
+    return {
+      closest(sel) {
+        return sel === "[data-chat-column]" ? scope : null;
+      },
+      querySelector(sel) {
+        if (generating && sel.includes("data-chat-composer-collapsed-controls")) return { tagName: "SPAN" };
+        return null;
+      },
+    };
+  }
+
+  // 1. Generating detection
+  const genSurface = makeMockChatSurface({
+    messages: [{ role: "assistant", id: "m1", text: "正在回复..." }],
+    generating: true,
+  });
+  assert.equal(internals.isThreadGenerating(genSurface), true);
+
+  // 2. Last message is user -> no assistant turn key
+  const userLastSurface = makeMockChatSurface({
+    messages: [
+      { role: "assistant", id: "m1", text: "上次回复" },
+      { role: "user", id: "m2", text: "帮我继续" },
+    ],
+  });
+  assert.equal(internals.getLatestAssistantTurnKey(userLastSurface, "http://localhost/t/1"), null);
+
+  // 3. Last message is assistant -> deterministic turn key
+  const readySurface = makeMockChatSurface({
+    messages: [
+      { role: "user", id: "m1", text: "帮我优化按钮" },
+      { role: "assistant", id: "m2", text: "已完成按钮优化，是否现在提交推送？" },
+    ],
+  });
+  assert.equal(internals.isThreadGenerating(readySurface), false);
+  const turnKey = internals.getLatestAssistantTurnKey(readySurface, "http://localhost/t/1");
+  assert.ok(turnKey && turnKey.includes("m2"));
+
+  const emptyEditor = makeMockTiptapEditor([makeMockParagraph([])]).domEl;
+  const nonEmptyEditor = makeMockTiptapEditor([makeMockParagraph([makeMockText("草稿")])]).domEl;
+  const chipOnlyEditor = makeMockTiptapEditor([
+    makeMockParagraph([makeMockAtom("composer-skill", { skillName: "apple-design" })]),
+  ]).domEl;
+  const predictedKeys = new Set();
+
+  // Happy path: enabled, visible, settled, idle, empty editor, unseen turnKey -> true
+  assert.equal(
+    internals.shouldAutoPredictNextTurn({
+      enabled: true,
+      visibilityState: "visible",
+      isGenerating: false,
+      isBusy: false,
+      editor: emptyEditor,
+      turnKey,
+      predictedKeys,
+    }),
+    true,
+  );
+
+  // Blocked when disabled, hidden tab, generating, busy, non-empty text, chip-only, or already predicted
+  assert.equal(
+    internals.shouldAutoPredictNextTurn({
+      enabled: false,
+      visibilityState: "visible",
+      isGenerating: false,
+      isBusy: false,
+      editor: emptyEditor,
+      turnKey,
+      predictedKeys,
+    }),
+    false,
+  );
+  assert.equal(
+    internals.shouldAutoPredictNextTurn({
+      enabled: true,
+      visibilityState: "hidden",
+      isGenerating: false,
+      isBusy: false,
+      editor: emptyEditor,
+      turnKey,
+      predictedKeys,
+    }),
+    false,
+  );
+  assert.equal(
+    internals.shouldAutoPredictNextTurn({
+      enabled: true,
+      visibilityState: "visible",
+      isGenerating: true,
+      isBusy: false,
+      editor: emptyEditor,
+      turnKey,
+      predictedKeys,
+    }),
+    false,
+  );
+  assert.equal(
+    internals.shouldAutoPredictNextTurn({
+      enabled: true,
+      visibilityState: "visible",
+      isGenerating: false,
+      isBusy: false,
+      editor: nonEmptyEditor,
+      turnKey,
+      predictedKeys,
+    }),
+    false,
+  );
+  assert.equal(
+    internals.shouldAutoPredictNextTurn({
+      enabled: true,
+      visibilityState: "visible",
+      isGenerating: false,
+      isBusy: false,
+      editor: chipOnlyEditor,
+      turnKey,
+      predictedKeys,
+    }),
+    false,
+  );
+
+  predictedKeys.add(turnKey);
+  assert.equal(
+    internals.shouldAutoPredictNextTurn({
+      enabled: true,
+      visibilityState: "visible",
+      isGenerating: false,
+      isBusy: false,
+      editor: emptyEditor,
+      turnKey,
+      predictedKeys,
+    }),
+    false,
+  );
+
+  // [Review-#3] When message has stable data-message-id, text tweaks (copy button / fold expand) must NOT change turnKey!
+  const stableBefore = makeMockChatSurface({
+    messages: [{ role: "assistant", id: "msg-42", text: "原始回复正文" }],
+  });
+  const stableAfter = makeMockChatSurface({
+    messages: [{ role: "assistant", id: "msg-42", text: "原始回复正文 已复制" }],
+  });
+  const keyBefore = internals.getLatestAssistantTurnKey(stableBefore, "http://localhost/t/1");
+  const keyAfter = internals.getLatestAssistantTurnKey(stableAfter, "http://localhost/t/1");
+  assert.equal(keyBefore, keyAfter, "turnKey with stable data-message-id must ignore cosmetic text tweaks");
+
+  // [Review-#1] Non-composer focus (search input, button, dialog open, or Esc outside surface) must NOT be hijacked!
+  assert.equal(typeof internals.canAcceptPredictionOutsideSurface, "function");
+  assert.equal(
+    internals.canAcceptPredictionOutsideSurface({
+      key: "Tab",
+      acceptKey: "tab",
+      targetTag: "INPUT",
+      targetEditable: false,
+      hasDialogOpen: false,
+    }),
+    false,
+    "Tab inside external input must never be hijacked",
+  );
+  assert.equal(
+    internals.canAcceptPredictionOutsideSurface({
+      key: "Escape",
+      acceptKey: "tab",
+      targetTag: "BODY",
+      targetEditable: false,
+      hasDialogOpen: false,
+    }),
+    false,
+    "Escape outside surface must never be hijacked",
+  );
+  assert.equal(
+    internals.canAcceptPredictionOutsideSurface({
+      key: "Tab",
+      acceptKey: "tab",
+      targetTag: "BODY",
+      targetEditable: false,
+      hasDialogOpen: true,
+    }),
+    false,
+    "Tab while another popover/dialog is open must never be hijacked",
+  );
+  assert.equal(
+    internals.canAcceptPredictionOutsideSurface({
+      key: "ArrowRight",
+      acceptKey: "arrow_right",
+      targetTag: "BODY",
+      targetEditable: false,
+      hasDialogOpen: false,
+    }),
+    false,
+    "ArrowRight outside surface must never hijack navigation",
+  );
+  assert.equal(
+    internals.canAcceptPredictionOutsideSurface({
+      key: "Tab",
+      acceptKey: "tab",
+      targetTag: "BODY",
+      targetEditable: false,
+      hasDialogOpen: false,
+    }),
+    true,
+    "Tab on neutral document.body with no open dialog may accept unique visible prediction",
+  );
+});
+
+test("[Bugfix] idle T3 send button carrying data-chat-composer-transition-actions must NOT be treated as generating", () => {
+  const internals = loadPluginInternals();
+
+  // Mirrors real T3 ChatView idle send button:
+  // <button data-chat-composer-transition-actions="true" aria-label="Send message">
+  const idleWithRealT3SendButton = {
+    querySelector(sel) {
+      if (sel.includes('data-chat-composer-transition-actions="true"') && !sel.includes("aria-busy")) {
+        return { tagName: "BUTTON", disabled: false, getAttribute: (k) => (k === "aria-label" ? "Send message" : null) };
+      }
+      return null;
+    },
+  };
+  assert.equal(
+    internals.isThreadGenerating(idleWithRealT3SendButton),
+    false,
+    "idle T3 send button with data-chat-composer-transition-actions must NOT block auto-predict",
+  );
+
+  // Real T3 running state renders <span data-chat-composer-collapsed-controls="true"><button aria-label="Stop generation">
+  const runningWithCollapsedControls = {
+    querySelector(sel) {
+      if (sel.includes('data-chat-composer-collapsed-controls="true"')) {
+        return { tagName: "SPAN" };
+      }
+      return null;
+    },
+  };
+  assert.equal(internals.isThreadGenerating(runningWithCollapsedControls), true);
+
+  // Real T3 stopping state has disabled="true" button with aria-label="Stopping"
+  const stoppingState = {
+    querySelector(sel) {
+      if (sel.includes("stopping") || sel.includes("Stop")) {
+        return { tagName: "BUTTON", disabled: true, getAttribute: () => "Stopping" };
+      }
+      return null;
+    },
+  };
+  assert.equal(
+    internals.isThreadGenerating(stoppingState),
+    true,
+    "Stopping phase (disabled stop button) is still in-flight and must not trigger prediction",
+  );
+
+  // Send button with aria-busy="true" while submitting is still generating/in-flight
+  const busySendButton = {
+    querySelector(sel) {
+      if (sel.includes('aria-busy="true"')) {
+        return { tagName: "BUTTON", disabled: true };
+      }
+      return null;
+    },
+  };
+  assert.equal(internals.isThreadGenerating(busySendButton), true);
+
+  // Language-agnostic timeline working row inside chat column
+  const workingRowSurface = {
+    closest(sel) {
+      if (sel !== "[data-chat-column]") return null;
+      return {
+        querySelector(inner) {
+          return inner === '[data-timeline-row-kind="working"]' ? { tagName: "DIV" } : null;
+        },
+      };
+    },
+    querySelector() {
+      return null;
+    },
+  };
+  assert.equal(internals.isThreadGenerating(workingRowSurface), true);
+
+  // Chinese locale "正在停止" disabled stop button
+  const zhStoppingSurface = {
+    querySelector(sel) {
+      return sel.includes("正在停止") ? { tagName: "BUTTON", disabled: true } : null;
+    },
+  };
+  assert.equal(internals.isThreadGenerating(zhStoppingSurface), true);
+});
+
+test("[Bugfix] native T3 prompt suggestion detection yields politely and avoids duplicate ghost UI", () => {
+  const internals = loadPluginInternals();
+  assert.equal(typeof internals.hasNativePromptSuggestion, "function");
+
+  const withNativeBtn = {
+    querySelector(sel) {
+      if (sel.includes('aria-label="Use suggested prompt"')) return { tagName: "BUTTON" };
+      return null;
+    },
+  };
+  const withNativePlaceholderKbd = {
+    querySelector() {
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel !== ".text-placeholder") return [];
+      return [
+        {
+          closest() {
+            return null;
+          },
+          querySelector(inner) {
+            if (inner.includes("kbd")) return { tagName: "KBD", textContent: "⇥ Tab" };
+            return null;
+          },
+        },
+      ];
+    },
+  };
+  const withoutNative = {
+    querySelector() {
+      return null;
+    },
+  };
+
+  assert.equal(internals.hasNativePromptSuggestion(withNativeBtn), true);
+  assert.equal(internals.hasNativePromptSuggestion(withNativePlaceholderKbd), true);
+  assert.equal(internals.hasNativePromptSuggestion(withoutNative), false);
+
+  const emptyEditor = makeMockTiptapEditor([makeMockParagraph([])]).domEl;
+  assert.equal(
+    internals.shouldAutoPredictNextTurn({
+      enabled: true,
+      visibilityState: "visible",
+      isGenerating: false,
+      isBusy: false,
+      hasNativeSuggestion: true,
+      editor: emptyEditor,
+      turnKey: "http://localhost/t/1::id:m2",
+    }),
+    false,
+    "auto-predict must yield when T3 native prompt suggestion is already visible",
+  );
+});
+
+test("[Bugfix] auto-predict uses edge-trigger + cooldown instead of permanent lock-out on failure", () => {
+  const internals = loadPluginInternals();
+  const emptyEditor = makeMockTiptapEditor([makeMockParagraph([])]).domEl;
+  const turnKey = "http://localhost/t/1::id:m9";
+  const dismissedKeys = new Set();
+  const failedCooldowns = new Map([[turnKey, 1000]]);
+
+  // Inside 30s cooldown window -> blocked
+  assert.equal(
+    internals.shouldAutoPredictNextTurn({
+      enabled: true,
+      visibilityState: "visible",
+      isGenerating: false,
+      isBusy: false,
+      hasNativeSuggestion: false,
+      requireFreshTurnEnd: true,
+      hasFreshTurnEnd: true,
+      editor: emptyEditor,
+      turnKey,
+      dismissedKeys,
+      failedCooldowns,
+      now: 15_000,
+      cooldownMs: 30_000,
+    }),
+    false,
+    "recent failure should pause within cooldown window",
+  );
+
+  // After 30s cooldown expires -> allowed again (NOT permanently locked out!)
+  assert.equal(
+    internals.shouldAutoPredictNextTurn({
+      enabled: true,
+      visibilityState: "visible",
+      isGenerating: false,
+      isBusy: false,
+      hasNativeSuggestion: false,
+      requireFreshTurnEnd: true,
+      hasFreshTurnEnd: true,
+      editor: emptyEditor,
+      turnKey,
+      dismissedKeys,
+      failedCooldowns,
+      now: 35_000,
+      cooldownMs: 30_000,
+    }),
+    true,
+    "expired cooldown must allow retrying auto-predict instead of permanent lock-out",
+  );
+
+  // Opening an old history thread without a fresh turn-end edge -> blocked (avoid burning quota)
+  assert.equal(
+    internals.shouldAutoPredictNextTurn({
+      enabled: true,
+      visibilityState: "visible",
+      isGenerating: false,
+      isBusy: false,
+      hasNativeSuggestion: false,
+      requireFreshTurnEnd: true,
+      hasFreshTurnEnd: false,
+      editor: emptyEditor,
+      turnKey: "http://localhost/t/old::id:m1",
+      dismissedKeys,
+      failedCooldowns: new Map(),
+      now: 35_000,
+    }),
+    false,
+    "viewing a historical thread without turn-end edge must not burn quota",
+  );
+
+  // Explicitly dismissed turn -> blocked
+  dismissedKeys.add(turnKey);
+  assert.equal(
+    internals.shouldAutoPredictNextTurn({
+      enabled: true,
+      visibilityState: "visible",
+      isGenerating: false,
+      isBusy: false,
+      hasNativeSuggestion: false,
+      requireFreshTurnEnd: true,
+      hasFreshTurnEnd: true,
+      editor: emptyEditor,
+      turnKey,
+      dismissedKeys,
+      failedCooldowns: new Map(),
+      now: 40_000,
+    }),
+    false,
+  );
+});
+
+test("[Bugfix] parsePredictedIntent filters automated notification mimicry and verbatim repeats of last user turn", () => {
+  const internals = loadPluginInternals();
+  assert.equal(internals.parsePredictedIntent("Delegated task finished: check logs"), "");
+  assert.equal(internals.parsePredictedIntent("Update on pull request #42: checks passed"), "");
+  assert.equal(
+    internals.parsePredictedIntent("帮我提交推送", { mode: "next_turn", lastUserMessage: "帮我提交推送" }),
+    "",
+    "must not repeat the user's exact last message verbatim",
+  );
+  assert.equal(
+    internals.parsePredictedIntent("跑一下完整单测并同步到本机 T3", {
+      mode: "next_turn",
+      lastUserMessage: "帮我修复自动预测 Bug",
+    }),
+    "跑一下完整单测并同步到本机 T3",
+  );
+});
+
+test("[Review-Fix] parsePredictedIntent preserves hyphenated English words and null/undefined/none sentences", () => {
+  const internals = loadPluginInternals();
+  assert.equal(internals.parsePredictedIntent("Next-gen architecture review"), "Next-gen architecture review");
+  assert.equal(internals.parsePredictedIntent("user-friendly error message"), "user-friendly error message");
+  assert.equal(internals.parsePredictedIntent("next-turn prediction test"), "next-turn prediction test");
+  assert.equal(internals.parsePredictedIntent("prompt-based test cases"), "prompt-based test cases");
+  assert.equal(internals.parsePredictedIntent("undefined is still thrown in parser.ts"), "undefined is still thrown in parser.ts");
+  assert.equal(internals.parsePredictedIntent("null check on response.data"), "null check on response.data");
+  assert.equal(internals.parsePredictedIntent("none of the tests ran yet"), "none of the tests ran yet");
+  // Standalone sentinel values must still be rejected
+  assert.equal(internals.parsePredictedIntent("none"), "");
+  assert.equal(internals.parsePredictedIntent("N/A."), "");
+  assert.equal(internals.parsePredictedIntent("null"), "");
+  assert.equal(internals.parsePredictedIntent("undefined"), "");
+});
+
+test("[Review-Fix] hasNativePromptSuggestion ignores footer/plugin kbd elements and only matches editor placeholder", () => {
+  const internals = loadPluginInternals();
+  const fakeFooterPlaceholder = {
+    closest(sel) {
+      return sel.includes("data-chat-composer-footer") ? {} : null;
+    },
+    querySelector() {
+      return { tagName: "KBD", textContent: "Tab" };
+    },
+  };
+  const fakeEditorPlaceholder = {
+    closest() {
+      return null;
+    },
+    querySelector(sel) {
+      if (sel.includes("button")) return null;
+      return { tagName: "KBD", textContent: "⇥ Tab" };
+    },
+  };
+  const fakeNonTabKbd = {
+    closest() {
+      return null;
+    },
+    querySelector(sel) {
+      if (sel.includes("button")) return null;
+      return { tagName: "KBD", textContent: "⌘K" };
+    },
+  };
+
+  assert.equal(
+    internals.hasNativePromptSuggestion({
+      querySelector() {
+        return null;
+      },
+      querySelectorAll(sel) {
+        return sel === ".text-placeholder" ? [fakeFooterPlaceholder] : [];
+      },
+    }),
+    false,
+    "footer .text-placeholder kbd must NOT be misidentified as native prompt suggestion",
+  );
+  assert.equal(
+    internals.hasNativePromptSuggestion({
+      querySelector() {
+        return null;
+      },
+      querySelectorAll(sel) {
+        return sel === ".text-placeholder" ? [fakeNonTabKbd] : [];
+      },
+    }),
+    false,
+    "non-Tab kbd in placeholder must NOT be misidentified as native prompt suggestion",
+  );
+  assert.equal(
+    internals.hasNativePromptSuggestion({
+      querySelector() {
+        return null;
+      },
+      querySelectorAll(sel) {
+        return sel === ".text-placeholder" ? [fakeEditorPlaceholder] : [];
+      },
+    }),
+    true,
+    "editor .text-placeholder with Tab kbd must be detected as native prompt suggestion",
+  );
+
+  // Plugin's own inline ghost overlay must NEVER trigger self-detection as native suggestion
+  const ownInlineGhostPlaceholder = {
+    closest(sel) {
+      return sel.includes("data-t3ca-inline-ghost") ? {} : null;
+    },
+    querySelector() {
+      return { tagName: "BUTTON", textContent: "⇥ Tab" };
+    },
+  };
+  assert.equal(
+    internals.hasNativePromptSuggestion({
+      querySelector() {
+        return null;
+      },
+      querySelectorAll(sel) {
+        return sel === ".text-placeholder" ? [ownInlineGhostPlaceholder] : [];
+      },
+    }),
+    false,
+    "plugin's own [data-t3ca-inline-ghost] must never self-trigger native suggestion yield",
+  );
+
+  // Ensure no legacy popup ghost bar remains in plugin source
+  const pluginSrc = fs.readFileSync(PLUGIN_PATH, "utf8");
+  assert.ok(!pluginSrc.includes("t3ca-ghost-bar"), "external popup ghost bar must be completely removed");
+  assert.ok(pluginSrc.includes("t3ca-inline-ghost"), "inline native-style ghost overlay must be present");
+});

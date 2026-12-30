@@ -20,6 +20,7 @@
     enhancePreset: "balanced", // "balanced" | "structured" | "concise" | "custom"
     customEnhancePrompt: "",
     includeContext: true, // 参考最近 1-2 轮对话与工作区/分支上下文
+    autoPredictNextTurn: true, // AI 回复完成且输入框为空时自动预测下一句
     autoPredict: false,
     predictDebounceMs: 1200,
   };
@@ -71,13 +72,19 @@
     /^(?:i\s+(?:cannot|can't|am\s+unable)\s+.*|sorry,?\s+i\s+(?:cannot|can't)\b.*|抱歉[，,]?\s*我无法.*|作为\s*AI.*)$/i;
 
   const INTENT_PREFIX_RE =
-    /^(?:(?:next|suggested|recommended|predicted|possible|likely)\s+(?:user\s+)?(?:prompt|message|question|follow[- ]?up|step)|follow[- ]?up|suggestion|prompt|user|next|下一步(?:建议|提问|指令)?|建议(?:提问|输入)?|推荐(?:提问|回复)?|追问|续写|预测续写|用户)\s*[:：-]\s*/i;
+    /^(?:(?:next|suggested|recommended|predicted|possible|likely)\s+(?:user\s+)?(?:prompt|message|question|follow[- ]?up|step)|follow[- ]?up|suggestion|prompt|user|next|下一步(?:建议|提问|指令)?|建议(?:提问|输入)?|推荐(?:提问|回复)?|追问|续写|预测续写|用户)\s*(?:[:：]\s*|\s+-\s+)/i;
   const INTENT_HEADER_ONLY_RE =
     /^(?:(?:next|suggested|recommended|predicted)\s+(?:user\s+)?(?:prompt|message|question|follow[- ]?up|step)|follow[- ]?up|suggestion|prompt|下一步(?:建议|提问)?|建议|推荐提问|追问|续写)\s*[:：]?\s*$/i;
   const BULLET_PREFIX_RE = /^(?:[-*+>•]|\d+[.)、])\s+/;
   const INTENT_META_OR_REFUSAL_RE =
-    /^(?:i\s+(?:cannot|can't|am\s+unable|don't\s+have)|as\s+an\s+ai|sorry,?\s+i\b|here\s+(?:is|are)\s+(?:a|the|one|some)\b|no\s+(?:suggestion|follow[- ]?up)|none|n\/a|null|undefined|抱歉|对不起|作为\s*AI|无法(?:预测|生成|提供)|没有(?:建议|合适)|暂无建议|以下是)/i;
+    /^(?:i\s+(?:cannot|can't|am\s+unable|don't\s+have)|as\s+an\s+ai|sorry,?\s+i\b|here\s+(?:is|are)\s+(?:a|the|one|some)\b|no\s+(?:suggestion|follow[- ]?up)|抱歉|对不起|作为\s*AI|无法(?:预测|生成|提供)|没有(?:建议|合适)|暂无建议|以下是)/i;
+  const INTENT_EMPTY_SENTINEL_RE = /^(?:none|n\/a|null|undefined)[.。!！?？]*$/i;
+  const AUTOMATED_NOTIFICATION_RE =
+    /^(?:delegated\s+task\b|update\s+on\s+pull\s+request\s+#\d+(?:\s*\(|[,:])|\[?(?:system|notice|automation|cron|webhook)\]?\s*[:：])/i;
   const PURE_PUNCT_RE = /^[\p{P}\p{S}\s]+$/u;
+  const HAS_WORD_CHAR_RE = /[\p{L}\p{N}]/u;
+  const AUTO_PREDICT_FAIL_COOLDOWN_MS = 30_000;
+  const AUTO_PREDICT_LOADING_GRACE_MS = 250;
   const QUOTE_PAIRS = [
     ['"', '"'],
     ["'", "'"],
@@ -262,7 +269,30 @@
     return slice.replace(/[,:;，：；\s]+$/, "").trim();
   }
 
-  function parsePredictedIntent(rawText) {
+  function collectLastUserMessage(surface) {
+    if (!surface) return "";
+    const scope =
+      surface.closest?.("[data-side-chat-pane]") ||
+      surface.closest?.("[data-chat-column]") ||
+      surface.closest?.("main") ||
+      document;
+    const nodes = Array.from(scope.querySelectorAll?.('[data-message-role="user"]') || []);
+    for (let i = nodes.length - 1; i >= 0; i -= 1) {
+      const bodyEl = nodes[i].querySelector?.("[data-user-message-body]") || nodes[i];
+      const text = stripCodeAndToolNoise(bodyEl.innerText || bodyEl.textContent || "");
+      if (text) return text;
+    }
+    return "";
+  }
+
+  function normalizeForRepeatCheck(text) {
+    return String(text || "")
+      .toLowerCase()
+      .replace(/[\p{P}\p{S}\s]+/gu, "")
+      .trim();
+  }
+
+  function parsePredictedIntent(rawText, options = {}) {
     if (typeof rawText !== "string") return "";
     const stripped = rawText
       .replace(/\r\n/g, "\n")
@@ -292,11 +322,19 @@
     }
 
     cleaned = cleaned.replace(/\s+/g, " ").trim();
-    if (!cleaned || PURE_PUNCT_RE.test(cleaned)) return "";
+    if (!cleaned || PURE_PUNCT_RE.test(cleaned) || !HAS_WORD_CHAR_RE.test(cleaned)) return "";
     if (INTENT_META_OR_REFUSAL_RE.test(cleaned)) return "";
+    if (INTENT_EMPTY_SENTINEL_RE.test(cleaned)) return "";
+    if (AUTOMATED_NOTIFICATION_RE.test(cleaned)) return "";
 
     const clamped = clampIntentLength(cleaned, 90);
-    if (!clamped || PURE_PUNCT_RE.test(clamped)) return "";
+    if (!clamped || PURE_PUNCT_RE.test(clamped) || !HAS_WORD_CHAR_RE.test(clamped)) return "";
+
+    if (options?.lastUserMessage) {
+      const normOut = normalizeForRepeatCheck(clamped);
+      const normPrev = normalizeForRepeatCheck(options.lastUserMessage);
+      if (normOut && normPrev && normOut === normPrev) return "";
+    }
     return clamped;
   }
 
@@ -358,12 +396,14 @@
     if (mode === "next_turn") {
       const lines = [
         "【OVERRIDE】Ignore all speech-to-text, verbatim cleanup, and draft-insertion rules below.",
-        "Predict the single most likely next follow-up message the human user will type in this coding assistant chat, anchored primarily on the latest turn in <recent_conversation> (especially any open question, option choice, or concrete next step at the end of the assistant reply).",
+        "Predict the human user's single most likely next message in their own voice, anchored on the end of the latest assistant reply in <recent_conversation> (especially any open question, option choice, pending confirmation, or concrete next step).",
         "Rules:",
-        "- Write in the exact same language the user used in <recent_conversation>.",
-        "- Respect any user corrections or negative constraints from earlier turns.",
-        "- If the latest turn already resolved the task cleanly, predict a natural verification or next-step request; never invent unmentioned errors or broken UI.",
-        "- Put ONLY ONE short, natural, actionable user message (under 80 characters) into the `transcription` JSON field. No quotes, no bullets, no prefixes, no markdown, no explanation.",
+        "- Write from the user's first-person perspective in the exact language and concise tone the user used in <recent_conversation>.",
+        "- Keep it crisp and directly sendable (under 20 words in English, or under 35 characters in Chinese).",
+        "- Respect user corrections and negative constraints from earlier turns; never invent unmentioned bugs or repeat the user's last message verbatim.",
+        "- Never mimic automated notifications, PR updates, or delegated task reports. Do not use tools.",
+        "- If the task is already finished with no clear, natural follow-up, output an empty string in `transcription`.",
+        "- Put ONLY the predicted user message (or empty string) into the `transcription` JSON field. No quotes, bullets, prefixes, markdown, or explanation.",
       ];
       if (previousSuggestion) {
         lines.push(
@@ -723,73 +763,59 @@
         color: var(--foreground, inherit);
       }
 
-      /* 幽灵预测提示条 */
-      .t3ca-ghost-bar {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        margin: 2px 10px 6px;
-        padding: 6px 10px;
-        border-radius: 8px;
-        border: 1px solid color-mix(in srgb, var(--t3ca-blue) 30%, var(--border, #444));
-        background: color-mix(in srgb, var(--t3ca-blue) 7%, var(--background, transparent));
-        color: var(--foreground, inherit);
-        font-size: 12px;
-        line-height: 1.4;
-        cursor: pointer;
-        transition: border-color 120ms ease, background-color 120ms ease;
+      /* 原生同层内联幽灵提示（直接融入输入框，零额外弹窗/底条） */
+      [data-t3ca-suppressed="true"] {
+        visibility: hidden !important;
+        opacity: 0 !important;
       }
-      .t3ca-ghost-bar:hover {
-        border-color: color-mix(in srgb, var(--t3ca-blue) 60%, var(--border, #444));
-        background: color-mix(in srgb, var(--t3ca-blue) 12%, var(--background, transparent));
+      .t3ca-inline-ghost {
+        pointer-events: none;
+        user-select: none;
+        color: var(--contrast-placeholder, var(--placeholder, var(--muted-foreground, #888)));
+        line-height: 1.625;
+        text-align: start;
+        word-break: break-word;
+        overflow-wrap: break-word;
+        white-space: pre-wrap;
       }
-      .t3ca-ghost-tag {
-        font-size: 10px;
-        font-weight: 600;
-        padding: 1px 6px;
-        border-radius: 5px;
-        background: color-mix(in srgb, var(--t3ca-blue) 15%, transparent);
-        color: var(--t3ca-blue);
-        flex-shrink: 0;
+      .t3ca-inline-ghost[data-mode="next_turn"] {
+        position: relative;
+        grid-column: 1 / 2;
+        grid-row: 1 / 2;
+        z-index: 1;
       }
-      .t3ca-ghost-text {
-        flex: 1;
-        min-width: 0;
+      .t3ca-inline-ghost[data-mode="continue"] {
+        position: absolute;
+        z-index: 2;
+        white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
-        white-space: nowrap;
       }
-      .t3ca-ghost-ops {
+      .t3ca-inline-kbd {
+        pointer-events: auto;
+        position: relative;
+        top: -1px;
+        margin-inline-start: 8px;
         display: inline-flex;
         align-items: center;
-        gap: 4px;
-        flex-shrink: 0;
-      }
-      .t3ca-ghost-kbd {
-        font-family: var(--font-mono, ui-monospace, monospace);
-        font-size: 10px;
-        font-weight: 600;
-        padding: 2px 6px;
+        height: 19px;
+        padding: 0 5px;
         border-radius: 5px;
-        border: 1px solid color-mix(in srgb, var(--t3ca-blue) 38%, var(--border, #555));
-        background: var(--background, transparent);
-        color: var(--t3ca-blue);
-        cursor: pointer;
-        white-space: nowrap;
-      }
-      .t3ca-ghost-op {
-        border: none;
+        border: 1px solid color-mix(in srgb, var(--foreground, #888) 16%, transparent);
         background: transparent;
-        color: var(--muted-foreground, #888);
-        cursor: pointer;
-        padding: 2px 5px;
-        border-radius: 5px;
-        font-size: 12px;
+        color: inherit;
+        font-family: var(--font-mono, ui-monospace, monospace);
+        font-size: 11px;
+        font-weight: 500;
         line-height: 1;
+        cursor: pointer;
+        vertical-align: baseline;
+        transition: color 120ms ease, border-color 120ms ease, background-color 120ms ease;
       }
-      .t3ca-ghost-op:hover {
-        background: color-mix(in srgb, var(--foreground, #888) 8%, transparent);
+      .t3ca-inline-kbd:hover {
         color: var(--foreground, inherit);
+        border-color: color-mix(in srgb, var(--foreground, #888) 32%, transparent);
+        background: color-mix(in srgb, var(--foreground, #888) 5%, transparent);
       }
 
       /* 精致设置浮层（头尾固定、中间可滚、深浅主题自适应） */
@@ -1402,6 +1428,196 @@
     const snap = extractDraftWithReferences(editor);
     const body = snap.textWithoutRefs;
     return body.length >= 6 && !snap.text.trim().startsWith("/");
+  }
+
+  function isThreadGenerating(surface) {
+    if (!surface || typeof surface.querySelector !== "function") return false;
+    // 1. Language-agnostic official T3 timeline working indicator inside the same chat column
+    const scope =
+      surface.closest?.("[data-side-chat-pane]") ||
+      surface.closest?.("[data-chat-column]") ||
+      surface.closest?.("main");
+    if (scope?.querySelector?.('[data-timeline-row-kind="working"]')) return true;
+    // 2. T3 collapsed/compact running container (note: idle send buttons also carry data-chat-composer-transition-actions)
+    if (surface.querySelector('[data-chat-composer-collapsed-controls="true"]')) return true;
+    if (surface.querySelector('[data-chat-composer-transition-actions="true"][aria-busy="true"]')) return true;
+    // 3. Wide desktop footer stop button (English & Chinese labels, including disabled "Stopping" / "正在停止" phase)
+    const stopBtn = surface.querySelector(
+      'button[aria-label*="stop generation" i], button[aria-label="stopping" i], button[aria-label*="停止生成"], button[aria-label*="正在停止"], button[aria-label*="停止回复"]',
+    );
+    return Boolean(stopBtn);
+  }
+
+  function hasNativePromptSuggestion(surface) {
+    if (!surface || typeof surface.querySelector !== "function") return false;
+    const nativeBtn = surface.querySelector(
+      'button[aria-label="Use suggested prompt" i], button[aria-label="使用建议的提示词"]',
+    );
+    if (nativeBtn && !nativeBtn.closest?.('[data-t3ca-inline-ghost="true"]')) return true;
+    const placeholders = Array.from(surface.querySelectorAll?.(".text-placeholder") || []);
+    for (const ph of placeholders) {
+      if (
+        ph.closest?.(
+          '[data-t3ca-inline-ghost="true"], [data-chat-composer-footer="true"], [data-t3ca-controls="true"], .t3ca-alert',
+        )
+      ) {
+        continue;
+      }
+      if (ph.querySelector?.("button")) return true;
+      const kbd = ph.querySelector?.("kbd");
+      if (kbd && /\btab\b/i.test(String(kbd.textContent || ""))) return true;
+    }
+    return false;
+  }
+
+  function findEditorGridHost(editor) {
+    if (!editor) return null;
+    const grid = editor.closest?.(".grid");
+    if (grid) return grid;
+    return editor.parentElement?.parentElement || editor.parentElement || null;
+  }
+
+  function measureEditorTailOffset(editor, host) {
+    if (!editor || !host || typeof document.createRange !== "function") return null;
+    try {
+      const hostRect = host.getBoundingClientRect();
+      const editorRect = editor.getBoundingClientRect();
+      if (!hostRect || !editorRect || hostRect.width <= 0) return null;
+
+      // Locate last meaningful child/text node inside editor to place inline continuation right after user's text
+      let targetNode = editor;
+      const walker = document.createTreeWalker?.(editor, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+      let lastContentNode = null;
+      if (walker) {
+        let cur;
+        while ((cur = walker.nextNode())) {
+          if (cur.nodeType === Node.TEXT_NODE) {
+            if ((cur.nodeValue || "").replace(/\u200B/g, "").length > 0) {
+              lastContentNode = cur;
+            }
+          } else if (cur.nodeType === Node.ELEMENT_NODE && cur.getAttribute?.("contenteditable") === "false") {
+            lastContentNode = cur;
+          }
+        }
+      }
+      if (lastContentNode) targetNode = lastContentNode;
+
+      let tailRect = null;
+      if (targetNode.nodeType === Node.TEXT_NODE) {
+        const range = document.createRange();
+        const len = (targetNode.nodeValue || "").length;
+        range.setStart(targetNode, len);
+        range.setEnd(targetNode, len);
+        const rects = range.getClientRects?.();
+        tailRect = (rects && rects.length ? rects[rects.length - 1] : null) || range.getBoundingClientRect();
+      } else if (targetNode !== editor && typeof targetNode.getBoundingClientRect === "function") {
+        tailRect = targetNode.getBoundingClientRect();
+      } else {
+        const range = document.createRange();
+        range.selectNodeContents(editor);
+        range.collapse(false);
+        const rects = range.getClientRects?.();
+        tailRect = (rects && rects.length ? rects[rects.length - 1] : null) || range.getBoundingClientRect();
+      }
+
+      if (!tailRect || (tailRect.width === 0 && tailRect.height === 0 && tailRect.top === 0 && tailRect.left === 0)) {
+        return null;
+      }
+      // Hide continuation if caret scrolled outside visible editor box
+      if (tailRect.bottom < editorRect.top - 2 || tailRect.top > editorRect.bottom + 2) {
+        return { visible: false };
+      }
+      const remaining = hostRect.right - tailRect.right - 8;
+      if (remaining >= 64) {
+        return {
+          visible: true,
+          left: Math.max(0, tailRect.right - hostRect.left),
+          top: Math.max(0, tailRect.top - hostRect.top),
+          maxWidth: remaining,
+        };
+      }
+      // Not enough horizontal space left on this line: place cleanly at start of next line inside editor
+      return {
+        visible: true,
+        left: 0,
+        top: Math.max(0, tailRect.bottom - hostRect.top),
+        maxWidth: Math.max(80, hostRect.width - 8),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function getLatestAssistantTurnKey(surface, href = location.href) {
+    if (!surface) return null;
+    const scope =
+      surface.closest?.("[data-side-chat-pane]") ||
+      surface.closest?.("[data-chat-column]") ||
+      surface.closest?.("main") ||
+      document;
+    const nodes = Array.from(scope.querySelectorAll?.("[data-message-role]") || []);
+    if (!nodes.length) return null;
+
+    let lastNode = null;
+    for (let i = nodes.length - 1; i >= 0; i -= 1) {
+      const role = String(nodes[i].getAttribute?.("data-message-role") || "").toLowerCase();
+      if (role === "user" || role === "assistant") {
+        lastNode = { el: nodes[i], role };
+        break;
+      }
+    }
+    if (!lastNode || lastNode.role !== "assistant") return null;
+
+    const bodyEl =
+      lastNode.el.querySelector?.("[data-assistant-citation-source]") ||
+      lastNode.el;
+    const text = stripCodeAndToolNoise(bodyEl.innerText || bodyEl.textContent || "");
+    if (!text) return null;
+
+    const msgId =
+      lastNode.el.getAttribute?.("data-message-id") ||
+      lastNode.el.getAttribute?.("data-timeline-row-id") ||
+      "";
+    // When a stable message/row ID exists, key strictly by href + msgId so cosmetic UI mutations
+    // (copy button text, collapsed thinking blocks, Mermaid render) never re-trigger auto-prediction.
+    if (msgId) {
+      return `${href}::id:${msgId}`;
+    }
+    const head = text.slice(0, 48);
+    const tail = text.slice(-48);
+    return `${href}::txt:${text.length}::${head}::${tail}`;
+  }
+
+  function shouldAutoPredictNextTurn({
+    enabled,
+    visibilityState,
+    isGenerating,
+    isBusy,
+    hasNativeSuggestion = false,
+    requireFreshTurnEnd = false,
+    hasFreshTurnEnd = true,
+    editor,
+    turnKey,
+    predictedKeys,
+    dismissedKeys,
+    cachedPredictions,
+    failedCooldowns,
+    now = Date.now(),
+    cooldownMs = AUTO_PREDICT_FAIL_COOLDOWN_MS,
+  }) {
+    if (!enabled) return false;
+    if (visibilityState === "hidden") return false;
+    if (isGenerating || isBusy) return false;
+    if (hasNativeSuggestion) return false;
+    if (requireFreshTurnEnd && !hasFreshTurnEnd) return false;
+    if (!editor || !isEditorEmpty(editor)) return false;
+    if (!turnKey) return false;
+    if (predictedKeys?.has?.(turnKey)) return false;
+    if (dismissedKeys?.has?.(turnKey)) return false;
+    if (cachedPredictions?.has?.(turnKey)) return false;
+    const failedAt = failedCooldowns?.get?.(turnKey);
+    if (typeof failedAt === "number" && now - failedAt < cooldownMs) return false;
+    return true;
   }
 
   function shouldApplyEnhanceResult({ startHref, currentHref, startText, startRefSig, editor }) {
@@ -2258,6 +2474,14 @@
 
         <div class="t3ca-row">
           <div class="t3ca-row-label">
+            <span class="t3ca-row-title">回复完成后自动预测下一句</span>
+            <span class="t3ca-row-sub">AI 回复结束且输入框为空时自动推荐下一句（会消耗额度）</span>
+          </div>
+          <button type="button" class="t3ca-toggle" role="switch" data-role="auto-predict-next-turn" aria-checked="${settings.autoPredictNextTurn ? "true" : "false"}"></button>
+        </div>
+
+        <div class="t3ca-row">
+          <div class="t3ca-row-label">
             <span class="t3ca-row-title">打字停顿自动预测</span>
             <span class="t3ca-row-sub">停顿后自动续写，会消耗模型额度</span>
           </div>
@@ -2308,6 +2532,7 @@
     const customWrap = pop.querySelector('[data-role="custom-prompt-wrap"]');
     const customPrompt = pop.querySelector('[data-role="custom-prompt"]');
     const includeContextBtn = pop.querySelector('[data-role="include-context"]');
+    const autoPredictNextTurnBtn = pop.querySelector('[data-role="auto-predict-next-turn"]');
     const autoPredictBtn = pop.querySelector('[data-role="auto-predict"]');
     const debounceWrap = pop.querySelector('[data-role="debounce-wrap"]');
     const debounceSelect = pop.querySelector('[data-role="debounce-select"]');
@@ -2368,9 +2593,11 @@
           effortValue: step.value,
         };
       }
+      lastError = "";
+      clearAutoPredictCooldowns();
       saveSettings(settings);
       updateFooterStatus();
-      onSettingsChanged();
+      onSettingsChanged({ modelChanged: true });
     }
 
     function renderEffortSlider() {
@@ -2511,9 +2738,10 @@
         };
       }
       lastError = "";
+      clearAutoPredictCooldowns();
       saveSettings(settings);
       renderEffortSlider();
-      onSettingsChanged();
+      onSettingsChanged({ modelChanged: true });
     });
 
     acceptKeyPills.forEach((pill) => {
@@ -2546,6 +2774,15 @@
       settings = { ...settings, includeContext: next };
       includeContextBtn.setAttribute("aria-checked", String(next));
       saveSettings(settings);
+    });
+
+    autoPredictNextTurnBtn.addEventListener("click", () => {
+      const next = !settings.autoPredictNextTurn;
+      settings = { ...settings, autoPredictNextTurn: next };
+      autoPredictNextTurnBtn.setAttribute("aria-checked", String(next));
+      if (next) clearAutoPredictCooldowns();
+      saveSettings(settings);
+      onSettingsChanged({ autoNextTurnToggled: next });
     });
 
     autoPredictBtn.addEventListener("click", () => {
@@ -2611,19 +2848,85 @@
     return false;
   }
 
-  function findActiveController(target) {
-    // Cleanup detached controllers first
-    for (const ctrl of mountedControllers) {
-      if (!ctrl.surface.isConnected) mountedControllers.delete(ctrl);
+  // Module-level bounded LRU stores across thread switches and surface remounts:
+  // - nextTurnCache: restore successful predictions instantaneously without re-burning quota
+  // - dismissedTurnKeys: turns explicitly closed/dismissed by the user
+  // - failedTurnCooldowns: temporary failure backoff (30s) instead of permanent lock-out
+  const nextTurnCache = new Map();
+  const dismissedTurnKeys = new Set();
+  const failedTurnCooldowns = new Map();
+
+  function rememberNextTurnCache(key, text) {
+    if (!key || !text) return;
+    if (nextTurnCache.has(key)) nextTurnCache.delete(key);
+    nextTurnCache.set(key, text);
+    if (nextTurnCache.size > 50) {
+      const oldest = nextTurnCache.keys().next().value;
+      if (oldest !== undefined) nextTurnCache.delete(oldest);
     }
-    if (target instanceof Node) {
-      for (const ctrl of mountedControllers) {
-        if (ctrl.surface.contains(target)) return ctrl;
+  }
+
+  function rememberDismissedTurnKey(key) {
+    if (!key) return;
+    if (dismissedTurnKeys.has(key)) dismissedTurnKeys.delete(key);
+    dismissedTurnKeys.add(key);
+    nextTurnCache.delete(key);
+    if (dismissedTurnKeys.size > 200) {
+      const oldest = dismissedTurnKeys.values().next().value;
+      if (oldest !== undefined) dismissedTurnKeys.delete(oldest);
+    }
+  }
+
+  function markAutoPredictFailed(key, now = Date.now()) {
+    if (!key) return;
+    if (failedTurnCooldowns.has(key)) failedTurnCooldowns.delete(key);
+    failedTurnCooldowns.set(key, now);
+    if (failedTurnCooldowns.size > 100) {
+      const oldest = failedTurnCooldowns.keys().next().value;
+      if (oldest !== undefined) failedTurnCooldowns.delete(oldest);
+    }
+  }
+
+  function clearAutoPredictCooldowns() {
+    failedTurnCooldowns.clear();
+  }
+
+  function canAcceptPredictionOutsideSurface({ key, acceptKey, targetTag, targetEditable, hasDialogOpen }) {
+    if (hasDialogOpen) return false;
+    if (key === "Escape") return false;
+    if (acceptKey === "arrow_right" || key === "ArrowRight") return false;
+    if (targetEditable) return false;
+    const tag = String(targetTag || "").toUpperCase();
+    return tag === "BODY" || tag === "HTML";
+  }
+
+  function hasOpenModalOrPopover() {
+    if (activePopover) return true;
+    try {
+      return Boolean(document.querySelector('[role="dialog"], [aria-modal="true"]'));
+    } catch {
+      return false;
+    }
+  }
+
+  function cleanupDetachedControllers() {
+    for (const ctrl of [...mountedControllers]) {
+      if (!ctrl.surface.isConnected) {
+        ctrl.cleanup?.();
+        mountedControllers.delete(ctrl);
       }
     }
-    // Fallback: if focus momentarily landed on document.body while a prediction is visible, pick the visible one with prediction
+  }
+
+  function findActiveController(target) {
+    cleanupDetachedControllers();
+    if (target instanceof Node) {
+      for (const ctrl of mountedControllers) {
+        if (ctrl.surface.contains(target)) return { ctrl, insideSurface: true };
+      }
+    }
     const withPred = [...mountedControllers].filter((c) => c.hasPrediction());
-    if (withPred.length === 1) return withPred[0];
+    if (withPred.length === 1) return { ctrl: withPred[0], insideSurface: false };
     return null;
   }
 
@@ -2631,10 +2934,11 @@
     "keydown",
     (e) => {
       const target = e.target instanceof Node ? e.target : document.activeElement;
-      const ctrl = findActiveController(target);
-      if (!ctrl) return;
+      const found = findActiveController(target);
+      if (!found) return;
+      const { ctrl, insideSurface } = found;
 
-      if (e.altKey && !e.metaKey && !e.ctrlKey && e.code === "KeyE" && ctrl.surface.contains(target)) {
+      if (insideSurface && e.altKey && !e.metaKey && !e.ctrlKey && e.code === "KeyE") {
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
@@ -2642,7 +2946,9 @@
         return;
       }
 
-      if (ctrl.hasPrediction()) {
+      if (!ctrl.hasPrediction()) return;
+
+      if (insideSurface) {
         const editor = ctrl.getEditor();
         if (matchesAcceptKey(e, editor)) {
           e.preventDefault();
@@ -2655,8 +2961,25 @@
           e.preventDefault();
           e.stopPropagation();
           e.stopImmediatePropagation();
-          ctrl.clearPrediction();
+          ctrl.dismissPrediction();
         }
+        return;
+      }
+
+      // Focus is outside composer surface: NEVER hijack external inputs, buttons, dialogs, ArrowRight, or Escape!
+      const el = target instanceof Element ? target : null;
+      const allowedOutside = canAcceptPredictionOutsideSurface({
+        key: e.key,
+        acceptKey: settings.acceptKey || "tab",
+        targetTag: el?.tagName || "BODY",
+        targetEditable: Boolean(el?.isContentEditable || el?.closest?.("input, textarea, select, button, [contenteditable='true']")),
+        hasDialogOpen: hasOpenModalOrPopover(),
+      });
+      if (allowedOutside && matchesAcceptKey(e, null)) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        ctrl.acceptPrediction();
       }
     },
     true,
@@ -2666,6 +2989,11 @@
 
   function mountOnSurface(surface) {
     if (!surface || surface.dataset.t3caMounted === "true") return;
+    // Always clean up any previous mount on this reused surface before mounting fresh listeners
+    if (typeof surface.__t3caCleanup === "function") {
+      surface.__t3caCleanup();
+      delete surface.__t3caCleanup;
+    }
     const actionsRight = surface.querySelector('[data-chat-composer-actions="right"]');
     const editor = getEditor(surface);
     if (!actionsRight || !editor) return;
@@ -2746,52 +3074,130 @@
     const alertExpandBtn = alertBox.querySelector('[data-role="alert-expand"]');
     const alertCopyBtn = alertBox.querySelector('[data-role="alert-copy"]');
 
-    // Ghost prediction bar
-    const ghostBar = document.createElement("div");
-    ghostBar.className = "t3ca-ghost-bar";
-    ghostBar.style.display = "none";
-    const ghostTag = document.createElement("span");
-    ghostTag.className = "t3ca-ghost-tag";
-    ghostTag.textContent = "预测";
-    const ghostTextEl = document.createElement("span");
-    ghostTextEl.className = "t3ca-ghost-text";
-    const ghostOps = document.createElement("span");
-    ghostOps.className = "t3ca-ghost-ops";
-    const ghostKbd = document.createElement("button");
-    ghostKbd.type = "button";
-    ghostKbd.className = "t3ca-ghost-kbd";
-    const ghostRetry = document.createElement("button");
-    ghostRetry.type = "button";
-    ghostRetry.className = "t3ca-ghost-op";
-    ghostRetry.title = "换一条预测";
-    ghostRetry.setAttribute("aria-label", "换一条预测");
-    ghostRetry.textContent = "↻";
-    const ghostClose = document.createElement("button");
-    ghostClose.type = "button";
-    ghostClose.className = "t3ca-ghost-op";
-    ghostClose.title = "关闭预测 (Esc)";
-    ghostClose.setAttribute("aria-label", "关闭预测");
-    ghostClose.textContent = "×";
-    ghostOps.append(ghostKbd, ghostRetry, ghostClose);
-    ghostBar.append(ghostTag, ghostTextEl, ghostOps);
+    // Inline ghost overlay rendered directly inside the editor's grid cell (exact match to T3 native placeholder, ZERO extra popup bar)
+    const inlineGhost = document.createElement("div");
+    inlineGhost.className = "t3ca-inline-ghost";
+    inlineGhost.setAttribute("data-t3ca-inline-ghost", "true");
+    inlineGhost.setAttribute("dir", "auto");
+    inlineGhost.dataset.mode = "next_turn";
+    inlineGhost.style.display = "none";
 
-    const footer = surface.querySelector('[data-chat-composer-footer="true"]');
-    if (footer && footer.parentElement) {
-      footer.parentElement.insertBefore(ghostBar, footer);
-    } else {
-      surface.appendChild(ghostBar);
-    }
+    const inlineGhostText = document.createElement("span");
+    const inlineGhostKbd = document.createElement("button");
+    inlineGhostKbd.type = "button";
+    inlineGhostKbd.tabIndex = -1;
+    inlineGhostKbd.className = "t3ca-inline-kbd";
+    inlineGhostKbd.setAttribute("aria-label", "采纳预测提示");
+    inlineGhost.append(inlineGhostText, inlineGhostKbd);
 
     let enhanceAbort = null;
     let predictAbort = null;
     let predictDebounceTimer = null;
+    let autoNextTurnTimer = null;
+    let predictLoadingGraceTimer = null;
     let currentPrediction = "";
     let currentPredictionMode = "continue"; // "continue" | "next_turn"
     let currentPredictionSource = "";
+    let lastAutoFailedTurnKey = "";
     let lastNextTurnSuggestion = "";
     let lastOriginalSnapshot = null;
     let lastKnownHref = location.href;
     let lastSurfaceError = "";
+    let wasGenerating = isThreadGenerating(surface);
+    let wasGeneratingHref = wasGenerating ? location.href : "";
+    let lastThreadSwitchAt = 0;
+    let pendingTurnEnd = false;
+    let submittedBaselineTurnKey = null;
+    let submittedHref = "";
+    let submittedAt = 0;
+    const mountAbort = new AbortController();
+    const editorObservers = new Map();
+    const editorScrollListeners = new WeakSet();
+    let timelineObserver = null;
+
+    function restoreSuppressedPlaceholders() {
+      const suppressed = surface.querySelectorAll('[data-t3ca-suppressed="true"]');
+      for (const el of suppressed) {
+        el.removeAttribute("data-t3ca-suppressed");
+      }
+    }
+
+    function suppressNativePlaceholders(host) {
+      if (!host) return;
+      const placeholders = host.querySelectorAll(".text-placeholder");
+      for (const el of placeholders) {
+        if (el === inlineGhost || inlineGhost.contains(el)) continue;
+        el.setAttribute("data-t3ca-suppressed", "true");
+      }
+    }
+
+    function attachInlineGhostHost(curEditor) {
+      const host = findEditorGridHost(curEditor);
+      if (!host) return null;
+      if (inlineGhost.parentElement !== host) {
+        host.appendChild(inlineGhost);
+      }
+      if (curEditor && !editorScrollListeners.has(curEditor)) {
+        editorScrollListeners.add(curEditor);
+        curEditor.addEventListener(
+          "scroll",
+          () => {
+            if (currentPrediction && currentPredictionMode === "continue") {
+              repositionContinueGhost();
+            }
+          },
+          { passive: true, signal: mountAbort.signal },
+        );
+      }
+      return host;
+    }
+
+    function repositionContinueGhost() {
+      if (!currentPrediction || currentPredictionMode !== "continue") return;
+      const curEditor = getEditor(surface);
+      const host = attachInlineGhostHost(curEditor);
+      if (!curEditor || !host) {
+        inlineGhost.style.display = "none";
+        return;
+      }
+      const pos = measureEditorTailOffset(curEditor, host);
+      if (pos && pos.visible === false) {
+        inlineGhost.style.display = "none";
+        return;
+      }
+      if (pos) {
+        inlineGhost.style.left = `${pos.left}px`;
+        inlineGhost.style.top = `${pos.top}px`;
+        inlineGhost.style.maxWidth = `${pos.maxWidth}px`;
+        inlineGhost.style.display = "block";
+      } else {
+        // Fallback inside host cell if range measurement is unavailable
+        inlineGhost.style.left = "0px";
+        inlineGhost.style.top = "0px";
+        inlineGhost.style.maxWidth = "100%";
+        inlineGhost.style.display = "none";
+      }
+    }
+
+    function cancelActivePredict() {
+      clearTimeout(predictLoadingGraceTimer);
+      if (predictAbort) {
+        predictAbort.abort();
+        predictAbort = null;
+      }
+      predictBtn.dataset.loading = "false";
+      predictBtn.innerHTML = iconPredict();
+    }
+
+    function cancelActiveEnhance() {
+      if (enhanceAbort) {
+        enhanceAbort.abort();
+        enhanceAbort = null;
+      }
+      enhanceBtn.dataset.loading = "false";
+      enhanceBtn.innerHTML = iconSparkle();
+      enhanceBtn.dataset.tooltip = `提示词增强 (${ENHANCE_KEY_LABEL})`;
+    }
 
     function hideErrorCard() {
       lastSurfaceError = "";
@@ -2821,9 +3227,9 @@
 
     function syncButtonIndicators() {
       const keyLabel = getAcceptKeyLabel(settings.acceptKey);
-      predictBtn.dataset.active = settings.autoPredict ? "true" : "false";
+      predictBtn.dataset.active = settings.autoPredict || settings.autoPredictNextTurn ? "true" : "false";
       predictBtn.dataset.tooltip = `输入预测 · 空框猜下句 / 续写 (${keyLabel})`;
-      ghostKbd.textContent = `${keyLabel} 采纳`;
+      inlineGhostKbd.textContent = settings.acceptKey === "tab" ? "⇥ Tab" : keyLabel;
 
       const bridgeReady = !!getBridge()?.runPostProcess && !!getBridge()?.getEnvTarget?.()?.prepared;
       if (lastSurfaceError) {
@@ -2836,26 +3242,104 @@
     }
     syncButtonIndicators();
 
+    function onSettingsUpdated(meta = {}) {
+      syncButtonIndicators();
+      if (!settings.autoPredictNextTurn) {
+        clearTimeout(autoNextTurnTimer);
+        pendingTurnEnd = false;
+        if (predictAbort && currentPredictionMode === "next_turn") {
+          cancelActivePredict();
+        }
+        if (currentPrediction && currentPredictionMode === "next_turn") {
+          clearPrediction();
+        }
+        return;
+      }
+      if (meta.autoNextTurnToggled === true) {
+        pendingTurnEnd = true;
+        scheduleAutoNextTurnPredict(260);
+        return;
+      }
+      if (meta.modelChanged && lastAutoFailedTurnKey) {
+        const curTurnKey = getLatestAssistantTurnKey(surface, location.href);
+        if (curTurnKey && curTurnKey === lastAutoFailedTurnKey) {
+          dismissedTurnKeys.delete(curTurnKey);
+          lastAutoFailedTurnKey = "";
+          pendingTurnEnd = true;
+          scheduleAutoNextTurnPredict(300);
+        }
+      }
+    }
+
     function clearUndoState() {
       lastOriginalSnapshot = null;
       undoBtn.style.display = "none";
     }
 
     function clearPrediction() {
+      clearTimeout(predictLoadingGraceTimer);
       currentPrediction = "";
       currentPredictionSource = "";
-      ghostBar.style.display = "none";
-      ghostTextEl.textContent = "";
+      inlineGhost.style.display = "none";
+      inlineGhost.style.left = "";
+      inlineGhost.style.top = "";
+      inlineGhost.style.maxWidth = "";
+      inlineGhostText.textContent = "";
+      restoreSuppressedPlaceholders();
+    }
+
+    function dismissPrediction() {
+      if (currentPrediction && currentPredictionMode === "next_turn") {
+        const curTurnKey = getLatestAssistantTurnKey(surface, location.href);
+        if (curTurnKey) rememberDismissedTurnKey(curTurnKey);
+      }
+      pendingTurnEnd = false;
+      clearPrediction();
+    }
+
+    function restoreCachedNextTurnIfAvailable() {
+      if (!settings.autoPredictNextTurn || !surface.isConnected) return false;
+      if (isThreadGenerating(surface) || enhanceAbort || predictAbort) return false;
+      if (hasNativePromptSuggestion(surface)) {
+        if (currentPrediction && currentPredictionMode === "next_turn") clearPrediction();
+        return false;
+      }
+      const curEditor = getEditor(surface);
+      if (!curEditor || !isEditorEmpty(curEditor)) return false;
+      const turnKey = getLatestAssistantTurnKey(surface, location.href);
+      if (!turnKey || dismissedTurnKeys.has(turnKey)) return false;
+      const cached = nextTurnCache.get(turnKey);
+      if (!cached) return false;
+      if (currentPrediction === cached && currentPredictionMode === "next_turn" && inlineGhost.style.display !== "none") {
+        const host = attachInlineGhostHost(curEditor);
+        suppressNativePlaceholders(host);
+        return true;
+      }
+      showPrediction(cached, "next_turn", "", { focusEditor: false });
+      return true;
     }
 
     function syncComposerEmptyState() {
       const curEditor = getEditor(surface);
       if (location.href !== lastKnownHref) {
         lastKnownHref = location.href;
+        lastThreadSwitchAt = Date.now();
+        clearTimeout(autoNextTurnTimer);
+        clearTimeout(predictDebounceTimer);
+        cancelActivePredict();
+        cancelActiveEnhance();
+        wasGenerating = false;
+        wasGeneratingHref = "";
+        pendingTurnEnd = false;
+        submittedBaselineTurnKey = null;
+        submittedHref = "";
+        submittedAt = 0;
+        lastAutoFailedTurnKey = "";
         clearUndoState();
         clearPrediction();
         hideErrorCard();
         lastNextTurnSuggestion = "";
+        restoreCachedNextTurnIfAvailable();
         return;
       }
       if (!curEditor || isEditorEmpty(curEditor)) {
@@ -2864,15 +3348,19 @@
         }
         if (currentPrediction && currentPredictionMode === "continue") {
           clearPrediction();
+        } else if (currentPrediction && currentPredictionMode === "next_turn") {
+          const host = attachInlineGhostHost(curEditor);
+          suppressNativePlaceholders(host);
         }
       }
     }
 
-    function showPrediction(pred, mode, sourceDraft) {
-      const cleaned = parsePredictedIntent(pred);
+    function showPrediction(pred, mode, sourceDraft, { focusEditor = true, lastUserMessage = "" } = {}) {
+      clearTimeout(predictLoadingGraceTimer);
+      const cleaned = parsePredictedIntent(pred, { mode, lastUserMessage });
       if (!cleaned) {
         clearPrediction();
-        return;
+        return false;
       }
       let displayText = cleaned;
       if (mode === "continue") {
@@ -2882,20 +3370,42 @@
         }
         if (!displayText) {
           clearPrediction();
-          return;
+          return false;
         }
       } else {
         lastNextTurnSuggestion = displayText;
       }
+
+      const curEditor = getEditor(surface);
+      const host = attachInlineGhostHost(curEditor);
+      if (!curEditor || !host) {
+        clearPrediction();
+        return false;
+      }
+
       currentPrediction = displayText;
       currentPredictionMode = mode;
       currentPredictionSource = sourceDraft;
-      ghostTag.textContent = mode === "next_turn" ? "下一句" : "续写";
-      ghostTextEl.textContent = displayText;
-      ghostBar.style.display = "flex";
-      // Return focus to editor immediately so Tab / accept key always targets composer!
-      const curEditor = getEditor(surface);
-      if (curEditor) curEditor.focus({ preventScroll: true });
+      inlineGhost.dataset.mode = mode;
+      inlineGhostText.textContent = displayText;
+      inlineGhostKbd.textContent = settings.acceptKey === "tab" ? "⇥ Tab" : getAcceptKeyLabel(settings.acceptKey);
+
+      if (mode === "next_turn") {
+        suppressNativePlaceholders(host);
+        inlineGhost.style.left = "";
+        inlineGhost.style.top = "";
+        inlineGhost.style.maxWidth = "";
+        inlineGhost.style.display = "block";
+      } else {
+        restoreSuppressedPlaceholders();
+        repositionContinueGhost();
+      }
+
+      // Only pull focus back to editor on explicit manual click so auto next-turn never hijacks scroll/selection
+      if (focusEditor) {
+        curEditor.focus({ preventScroll: true });
+      }
+      return true;
     }
 
     function acceptPrediction() {
@@ -2920,11 +3430,7 @@
 
     async function runEnhance() {
       if (enhanceAbort) {
-        enhanceAbort.abort();
-        enhanceAbort = null;
-        enhanceBtn.dataset.loading = "false";
-        enhanceBtn.innerHTML = iconSparkle();
-        enhanceBtn.dataset.tooltip = `提示词增强 (${ENHANCE_KEY_LABEL})`;
+        cancelActiveEnhance();
         return;
       }
 
@@ -2942,6 +3448,9 @@
         return;
       }
 
+      clearTimeout(autoNextTurnTimer);
+      clearTimeout(predictDebounceTimer);
+      cancelActivePredict();
       clearPrediction();
       hideErrorCard();
       const ctrl = new AbortController();
@@ -3015,18 +3524,20 @@
       }
     }
 
-    async function runPredict(manual = false) {
-      if (predictAbort) {
-        predictAbort.abort();
-        predictAbort = null;
-      }
+    async function runPredict(manual = false, { allowAutoNextTurn = false, turnKey = "" } = {}) {
+      clearTimeout(autoNextTurnTimer);
+      cancelActivePredict();
       const curEditor = getEditor(surface);
+      if (!curEditor) return;
       const startHref = location.href;
       const raw = readPlainEditorText(curEditor);
       const trimmed = raw.trim();
 
       const isNextTurn = isEditorEmpty(curEditor);
-      if (isNextTurn && !manual) return;
+      if (isNextTurn && !manual && !allowAutoNextTurn) return;
+      if (isNextTurn && allowAutoNextTurn && !manual) {
+        if (isThreadGenerating(surface) || hasNativePromptSuggestion(surface)) return;
+      }
       if (!isNextTurn && trimmed.length < (manual ? 2 : 6)) {
         if (manual) showToast("请先输入至少几个字，或清空输入框预测下一句");
         clearPrediction();
@@ -3042,17 +3553,27 @@
           ? collectRecentConversation(surface, isNextTurn ? MAX_INTENT_CONTEXT_CHARS : MAX_CONTEXT_CHARS)
           : "";
       if (isNextTurn && !recentConversation) {
-        showToast("当前会话还没有对话历史，先输入几个字试试续写");
+        if (manual) showToast("当前会话还没有对话历史，先输入几个字试试续写");
         return;
       }
 
-      if (manual) hideErrorCard();
+      const effectiveTurnKey = turnKey || (isNextTurn ? getLatestAssistantTurnKey(surface, startHref) : "");
+      const lastUserMessage = isNextTurn ? collectLastUserMessage(surface) : "";
+
+      if (manual) {
+        hideErrorCard();
+        if (effectiveTurnKey) {
+          dismissedTurnKeys.delete(effectiveTurnKey);
+          failedTurnCooldowns.delete(effectiveTurnKey);
+        }
+      }
+
       const workspaceHints = settings.includeContext ? collectWorkspaceHints(surface) : "";
       const instruction = buildPredictInstruction({
         mode: isNextTurn ? "next_turn" : "continue",
         recentConversation,
         workspaceHints,
-        previousSuggestion: isNextTurn ? lastNextTurnSuggestion : "",
+        previousSuggestion: isNextTurn && manual ? lastNextTurnSuggestion : "",
       });
 
       const ctrl = new AbortController();
@@ -3060,6 +3581,15 @@
       if (manual) {
         predictBtn.dataset.loading = "true";
         predictBtn.innerHTML = iconSpinner();
+      } else if (isNextTurn) {
+        currentPredictionMode = "next_turn";
+        // Quiet toolbar-only spinner after grace period — never pop up an extra bar outside the composer
+        predictLoadingGraceTimer = setTimeout(() => {
+          if (predictAbort === ctrl && !ctrl.signal.aborted && surface.isConnected && location.href === startHref) {
+            predictBtn.dataset.loading = "true";
+            predictBtn.innerHTML = iconSpinner();
+          }
+        }, AUTO_PREDICT_LOADING_GRACE_MS);
       }
 
       try {
@@ -3069,35 +3599,162 @@
           instruction,
           signal: ctrl.signal,
         });
+        clearTimeout(predictLoadingGraceTimer);
         if (ctrl.signal.aborted) return;
-        if (location.href !== startHref) return;
-        if (readPlainEditorText(getEditor(surface)) !== raw) return;
-        const parsed = parsePredictedIntent(rawOut);
+        if (!surface.isConnected || location.href !== startHref) return;
+        const latestEditor = getEditor(surface);
+        if (!latestEditor) return;
+        if (isNextTurn) {
+          if (!isEditorEmpty(latestEditor)) return;
+          if (!manual) {
+            if (!settings.autoPredictNextTurn || isThreadGenerating(surface) || hasNativePromptSuggestion(surface)) {
+              return;
+            }
+            if (effectiveTurnKey && getLatestAssistantTurnKey(surface, location.href) !== effectiveTurnKey) {
+              return;
+            }
+          }
+        } else if (readPlainEditorText(latestEditor) !== raw) {
+          return;
+        }
+
+        const parsed = parsePredictedIntent(rawOut, {
+          mode: isNextTurn ? "next_turn" : "continue",
+          lastUserMessage,
+        });
         if (parsed) {
-          showPrediction(parsed, isNextTurn ? "next_turn" : "continue", raw);
+          const shown = showPrediction(parsed, isNextTurn ? "next_turn" : "continue", raw, {
+            focusEditor: manual,
+            lastUserMessage,
+          });
+          if (shown && isNextTurn && effectiveTurnKey) {
+            rememberNextTurnCache(effectiveTurnKey, parsed);
+            failedTurnCooldowns.delete(effectiveTurnKey);
+            lastAutoFailedTurnKey = "";
+            pendingTurnEnd = false;
+          }
+        } else if (isNextTurn && !manual && effectiveTurnKey) {
+          markAutoPredictFailed(effectiveTurnKey);
+          pendingTurnEnd = false;
         } else if (manual) {
           showToast(isNextTurn ? "暂无合适的下一句预测" : "当前内容较完整，暂无续写建议");
         }
       } catch (err) {
+        clearTimeout(predictLoadingGraceTimer);
         if (ctrl.signal.aborted) return;
-        if (manual) showErrorCard("输入预测失败", err?.message || String(err));
+        if (!surface.isConnected || location.href !== startHref) return;
+        if (manual) {
+          showErrorCard("输入预测失败", err?.message || String(err));
+        } else if (isNextTurn) {
+          const msg = String(err?.message || err || "自动预测失败").trim();
+          lastError = msg;
+          lastSurfaceError = msg;
+          if (effectiveTurnKey) {
+            markAutoPredictFailed(effectiveTurnKey);
+            lastAutoFailedTurnKey = effectiveTurnKey;
+          }
+          pendingTurnEnd = false;
+          console.warn("[T3CA] 自动预测下一句失败:", msg);
+        }
       } finally {
-        if (predictAbort === ctrl) predictAbort = null;
-        predictBtn.dataset.loading = "false";
-        predictBtn.innerHTML = iconPredict();
-        syncButtonIndicators();
+        clearTimeout(predictLoadingGraceTimer);
+        if (predictAbort === ctrl || predictAbort === null) {
+          if (predictAbort === ctrl) predictAbort = null;
+          predictBtn.dataset.loading = "false";
+          predictBtn.innerHTML = iconPredict();
+          syncButtonIndicators();
+        }
       }
     }
 
-    // Register with top-level window capture dispatcher
-    mountedControllers.add({
+    function maybeAutoPredictNextTurn() {
+      if (!surface.isConnected) {
+        cleanupMount();
+        return;
+      }
+      if (hasNativePromptSuggestion(surface)) {
+        if (currentPrediction && currentPredictionMode === "next_turn") clearPrediction();
+        return;
+      }
+      if (restoreCachedNextTurnIfAvailable()) {
+        pendingTurnEnd = false;
+        return;
+      }
+      const bridgeReady = !!getBridge()?.runPostProcess && !!getBridge()?.getEnvTarget?.()?.prepared;
+      if (!bridgeReady) return;
+      const curEditor = getEditor(surface);
+      const turnKey = getLatestAssistantTurnKey(surface, location.href);
+      const ok = shouldAutoPredictNextTurn({
+        enabled: settings.autoPredictNextTurn,
+        visibilityState: document.visibilityState,
+        isGenerating: isThreadGenerating(surface),
+        isBusy: Boolean(enhanceAbort || predictAbort),
+        hasNativeSuggestion: hasNativePromptSuggestion(surface),
+        requireFreshTurnEnd: true,
+        hasFreshTurnEnd: pendingTurnEnd,
+        editor: curEditor,
+        turnKey,
+        dismissedKeys: dismissedTurnKeys,
+        cachedPredictions: nextTurnCache,
+        failedCooldowns: failedTurnCooldowns,
+      });
+      if (!ok) return;
+      void runPredict(false, { allowAutoNextTurn: true, turnKey });
+    }
+
+    function scheduleAutoNextTurnPredict(delayMs = 700) {
+      clearTimeout(autoNextTurnTimer);
+      if (!settings.autoPredictNextTurn || !surface.isConnected) return;
+      autoNextTurnTimer = setTimeout(() => {
+        maybeAutoPredictNextTurn();
+      }, delayMs);
+    }
+
+    const controllerRecord = {
       surface,
       getEditor: () => getEditor(surface),
       hasPrediction: () => Boolean(currentPrediction),
       acceptPrediction,
       clearPrediction,
+      dismissPrediction,
       runEnhance,
-    });
+      cleanup: cleanupMount,
+    };
+
+    function cleanupMount() {
+      mountAbort.abort();
+      clearTimeout(autoNextTurnTimer);
+      clearTimeout(predictDebounceTimer);
+      clearTimeout(predictLoadingGraceTimer);
+      if (predictAbort) {
+        predictAbort.abort();
+        predictAbort = null;
+      }
+      if (enhanceAbort) {
+        enhanceAbort.abort();
+        enhanceAbort = null;
+      }
+      if (timelineObserver) {
+        timelineObserver.disconnect();
+        timelineObserver = null;
+      }
+      restoreSuppressedPlaceholders();
+      inlineGhost.remove();
+      for (const [ed, obs] of editorObservers) {
+        try {
+          obs.disconnect();
+          delete ed.__t3caObserved;
+        } catch {
+          // ignore
+        }
+      }
+      editorObservers.clear();
+      mountedControllers.delete(controllerRecord);
+    }
+    surface.__t3caCleanup = cleanupMount;
+
+    // Register with top-level window capture dispatcher
+    mountedControllers.add(controllerRecord);
 
     alertCloseBtn.addEventListener("click", (e) => {
       e.preventDefault();
@@ -3108,7 +3765,7 @@
     alertSwitchBtn.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
-      openSettingsPopover(settingsBtn, surface, syncButtonIndicators);
+      openSettingsPopover(settingsBtn, surface, onSettingsUpdated);
     });
 
     alertExpandBtn.addEventListener("click", (e) => {
@@ -3159,33 +3816,154 @@
     settingsBtn.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
-      openSettingsPopover(settingsBtn, surface, syncButtonIndicators);
+      openSettingsPopover(settingsBtn, surface, onSettingsUpdated);
     });
 
-    ghostBar.addEventListener("click", (e) => {
-      if (e.target === ghostClose || e.target === ghostRetry) return;
+    inlineGhostKbd.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+    });
+
+    inlineGhostKbd.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
       acceptPrediction();
     });
 
-    ghostKbd.addEventListener("click", (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      acceptPrediction();
-    });
+    window.addEventListener(
+      "resize",
+      () => {
+        if (currentPrediction && currentPredictionMode === "continue") {
+          repositionContinueGhost();
+        }
+      },
+      { signal: mountAbort.signal },
+    );
 
-    ghostRetry.addEventListener("click", (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      void runPredict(true);
-    });
+    function recordUserSubmitIntent() {
+      submittedBaselineTurnKey = getLatestAssistantTurnKey(surface, location.href) || "__none__";
+      submittedHref = location.href;
+      submittedAt = Date.now();
+    }
 
-    ghostClose.addEventListener("click", (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      clearPrediction();
-    });
+    // Observe chat timeline & composer generation state (edge-triggered: generating true -> false)
+    const chatScope =
+      surface.closest("[data-side-chat-pane]") ||
+      surface.closest("[data-chat-column]") ||
+      surface.closest("main");
+    if (chatScope) {
+      timelineObserver = new MutationObserver((mutations) => {
+        if (!surface.isConnected) {
+          cleanupMount();
+          return;
+        }
+        if (location.href !== lastKnownHref) {
+          syncComposerEmptyState();
+          return;
+        }
+        const curEditor = getEditor(surface);
+        // Ignore mutations inside our own injected UI or inside the composer editor text itself
+        const relevant = mutations.some((m) => {
+          const t = m.target;
+          if (!(t instanceof Node)) return false;
+          if (group.contains(t) || inlineGhost.contains(t) || alertBox.contains(t)) return false;
+          if (curEditor && curEditor.contains(t)) return false;
+          return true;
+        });
+        if (!relevant) return;
+
+        // Yield immediately if native T3 prompt suggestion appeared before touching native placeholder visibility
+        if (hasNativePromptSuggestion(surface)) {
+          if (currentPredictionMode === "next_turn" && (currentPrediction || predictAbort)) {
+            cancelActivePredict();
+            clearPrediction();
+          }
+          return;
+        }
+
+        // Keep native placeholder suppressed if React recreated it while our next_turn ghost is visible
+        if (currentPrediction && currentPredictionMode === "next_turn" && isEditorEmpty(curEditor)) {
+          suppressNativePlaceholders(attachInlineGhostHost(curEditor));
+        }
+
+        const nowGenerating = isThreadGenerating(surface);
+        if (nowGenerating) {
+          // Ignore stale stop button still unmounting within 150ms of switching threads
+          if (Date.now() - lastThreadSwitchAt < 150) return;
+          wasGenerating = true;
+          wasGeneratingHref = location.href;
+          pendingTurnEnd = false;
+          clearTimeout(autoNextTurnTimer);
+          cancelActivePredict();
+          if (currentPredictionMode === "next_turn" && currentPrediction) {
+            clearPrediction();
+          }
+          return;
+        }
+
+        // Edge transition: running -> idle on the same thread
+        if (wasGenerating && wasGeneratingHref === location.href) {
+          wasGenerating = false;
+          wasGeneratingHref = "";
+          pendingTurnEnd = true;
+          submittedBaselineTurnKey = null;
+          submittedHref = "";
+          scheduleAutoNextTurnPredict(700);
+          return;
+        }
+        wasGenerating = false;
+        wasGeneratingHref = "";
+
+        // Fast-reply fallback: if user submitted within 2 min on this thread and a brand new assistant turnKey appeared
+        // even before MutationObserver observed the stop button, treat it as a fresh turn-end edge.
+        if (
+          submittedBaselineTurnKey !== null &&
+          submittedHref === location.href &&
+          Date.now() - submittedAt < 120_000
+        ) {
+          const curTurnKey = getLatestAssistantTurnKey(surface, location.href);
+          if (curTurnKey && curTurnKey !== submittedBaselineTurnKey) {
+            submittedBaselineTurnKey = null;
+            submittedHref = "";
+            pendingTurnEnd = true;
+            scheduleAutoNextTurnPredict(700);
+            return;
+          }
+        }
+
+        // Otherwise only restore cached prediction for returning to a previously predicted turn (no quota burn)
+        restoreCachedNextTurnIfAvailable();
+      });
+      timelineObserver.observe(chatScope, {
+        childList: true,
+        characterData: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: [
+          "aria-busy",
+          "aria-label",
+          "data-chat-composer-collapsed-controls",
+          "data-timeline-row-kind",
+          "data-message-role",
+          "data-message-id",
+        ],
+      });
+
+      const onVisibilityChange = () => {
+        if (!surface.isConnected) {
+          cleanupMount();
+          return;
+        }
+        if (document.visibilityState === "visible") {
+          if (pendingTurnEnd) {
+            scheduleAutoNextTurnPredict(450);
+          } else {
+            restoreCachedNextTurnIfAvailable();
+          }
+        }
+      };
+      document.addEventListener("visibilitychange", onVisibilityChange, { signal: mountAbort.signal });
+      restoreCachedNextTurnIfAvailable();
+    }
 
     const attachEditorObserver = (ed) => {
       if (!ed || ed.__t3caObserved) return;
@@ -3194,6 +3972,7 @@
         syncComposerEmptyState();
       });
       edObserver.observe(ed, { childList: true, characterData: true, subtree: true });
+      editorObservers.set(ed, edObserver);
     };
     attachEditorObserver(editor);
 
@@ -3201,53 +3980,73 @@
       "click",
       (e) => {
         const btn = e.target instanceof Element ? e.target.closest("button") : null;
-        if (!btn || group.contains(btn) || alertBox.contains(btn) || ghostBar.contains(btn)) return;
+        if (!btn || group.contains(btn) || alertBox.contains(btn) || inlineGhost.contains(btn)) return;
+        if (
+          btn.matches(
+            '[data-chat-composer-transition-actions="true"], button[type="submit"], button[aria-label*="send" i], button[aria-label*="发送"]',
+          ) &&
+          !isEditorEmpty(getEditor(surface))
+        ) {
+          recordUserSubmitIntent();
+        }
         setTimeout(syncComposerEmptyState, 50);
         setTimeout(syncComposerEmptyState, 220);
       },
-      true,
+      { capture: true, signal: mountAbort.signal },
     );
 
     surface.addEventListener(
       "keydown",
       (e) => {
         if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+          if (!isEditorEmpty(getEditor(surface))) {
+            recordUserSubmitIntent();
+          }
           setTimeout(syncComposerEmptyState, 40);
           setTimeout(syncComposerEmptyState, 200);
         }
       },
-      true,
+      { capture: true, signal: mountAbort.signal },
     );
 
-    surface.addEventListener("input", () => {
-      const curEditor = getEditor(surface);
-      attachEditorObserver(curEditor);
-      const curText = readPlainEditorText(curEditor);
-      if (currentPrediction && curText !== currentPredictionSource) {
-        clearPrediction();
-      }
-      if (isEditorEmpty(curEditor)) {
-        clearUndoState();
-      }
-      if (predictAbort) {
-        predictAbort.abort();
-        predictAbort = null;
-      }
-      clearTimeout(predictDebounceTimer);
-      if (settings.autoPredict && shouldTriggerAutoPredict(curEditor)) {
-        predictDebounceTimer = setTimeout(() => {
-          void runPredict(false);
-        }, settings.predictDebounceMs || 1200);
-      }
-    });
+    surface.addEventListener(
+      "input",
+      () => {
+        const curEditor = getEditor(surface);
+        attachEditorObserver(curEditor);
+        const curText = readPlainEditorText(curEditor);
+        if (currentPrediction && curText !== currentPredictionSource) {
+          clearPrediction();
+        }
+        if (!isEditorEmpty(curEditor)) {
+          pendingTurnEnd = false;
+          clearTimeout(autoNextTurnTimer);
+        } else {
+          clearUndoState();
+        }
+        cancelActivePredict();
+        clearTimeout(predictDebounceTimer);
+        if (settings.autoPredict && shouldTriggerAutoPredict(curEditor)) {
+          predictDebounceTimer = setTimeout(() => {
+            void runPredict(false);
+          }, settings.predictDebounceMs || 1200);
+        }
+      },
+      { signal: mountAbort.signal },
+    );
   }
 
   function scanComposers() {
+    cleanupDetachedControllers();
     const surfaces = document.querySelectorAll('[data-chat-composer-surface="true"]');
     for (const surface of surfaces) {
       if (surface.dataset.t3caMounted !== "true") {
         mountOnSurface(surface);
       } else if (!surface.querySelector('[data-t3ca-controls="true"]')) {
+        if (typeof surface.__t3caCleanup === "function") {
+          surface.__t3caCleanup();
+          delete surface.__t3caCleanup;
+        }
         delete surface.dataset.t3caMounted;
         mountOnSurface(surface);
       }
@@ -3287,6 +4086,11 @@
       isEditorEmpty,
       shouldTriggerAutoPredict,
       shouldApplyEnhanceResult,
+      isThreadGenerating,
+      hasNativePromptSuggestion,
+      getLatestAssistantTurnKey,
+      shouldAutoPredictNextTurn,
+      canAcceptPredictionOutsideSurface,
     };
   }
 
