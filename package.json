@@ -34,7 +34,7 @@
     "doctor": "node ./bin/cli.mjs doctor",
     "uninstall-plugin": "node ./bin/cli.mjs uninstall",
     "check:syntax": "node --check ./bin/cli.mjs && node --check ./src/plugin.js",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/cli.test.mjs test/plugin.test.mjs"
   },
   "keywords": [
     "t3-code",
