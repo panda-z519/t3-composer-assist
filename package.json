@@ -1,0 +1,50 @@
+{
+  "name": "t3-composer-assist",
+  "version": "1.0.0",
+  "description": "Zero-dependency prompt enhancer, intent predictor, and smooth reasoning-effort slider plugin for T3 Code desktop (no app.asar modification, keeps code signature intact).",
+  "type": "module",
+  "license": "MIT",
+  "author": "panda-z519",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/panda-z519/t3-composer-assist.git"
+  },
+  "homepage": "https://github.com/panda-z519/t3-composer-assist#readme",
+  "bugs": {
+    "url": "https://github.com/panda-z519/t3-composer-assist/issues"
+  },
+  "bin": {
+    "t3-composer-assist": "./bin/cli.mjs",
+    "t3ca": "./bin/cli.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "scripts/",
+    "README.md",
+    "README_EN.md",
+    "CHANGELOG.md",
+    "SECURITY.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "install-plugin": "node ./bin/cli.mjs install",
+    "sync": "node ./bin/cli.mjs sync",
+    "status": "node ./bin/cli.mjs status",
+    "doctor": "node ./bin/cli.mjs doctor",
+    "uninstall-plugin": "node ./bin/cli.mjs uninstall",
+    "check:syntax": "node --check ./bin/cli.mjs && node --check ./src/plugin.js",
+    "test": "node --test test/*.test.mjs"
+  },
+  "keywords": [
+    "t3-code",
+    "t3code",
+    "prompt-enhancer",
+    "intent-prediction",
+    "plugin",
+    "electron"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

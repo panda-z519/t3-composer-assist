@@ -1,0 +1,43 @@
+name: Bug 反馈 / T3 版本适配问题
+description: 反馈插件异常、界面错位或新版 T3 Code 钩子失配
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 简明描述发生了什么，以及期望的行为。
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: 操作系统
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Windows 11 / 10
+        - Linux
+    validations:
+      required: true
+  - type: input
+    id: t3_version
+    attributes:
+      label: T3 Code 版本
+      placeholder: 例如 0.1.19-nightly.20261230.7005
+    validations:
+      required: true
+  - type: textarea
+    id: doctor_output
+    attributes:
+      label: "`t3ca doctor` 输出或报错日志（请勿包含密钥）"
+      render: text
+      placeholder: 运行 node ~/.t3/plugins/t3-composer-assist/bin/cli.mjs doctor 后粘贴结果
+    validations:
+      required: true
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: 复现步骤与截图（可选）
+      description: 如有界面问题，欢迎直接拖入截图。
