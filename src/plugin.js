@@ -325,10 +325,11 @@
     ];
 
     if (refLines) {
+      const sampleTok = references[0]?.token || "{{ref1}}";
       lines.push(
         "Attached references preservation (CRITICAL):",
-        "- <transcript> contains placeholder tokens such as {{ref1}}. Each token represents a rich chip (@file, $skill, quote citation, or protected secret).",
-        "- Copy EVERY token into the output EXACTLY ONCE and UNCHANGED where it naturally belongs. Never drop, translate, rename, or explain a token, and keep a leading token at the start.",
+        `- <transcript> contains placeholder tokens such as ${sampleTok}. Each token represents a rich chip (@file, $skill, quote citation, or protected secret).`,
+        `- Copy EVERY token into the output EXACTLY ONCE and UNCHANGED where it naturally belongs. NEVER drop, translate, explain, or replace a token with its literal name (e.g. do NOT write $apple-design instead of ${sampleTok}), and keep a leading token at the start.`,
         `<draft_references>\n${refLines}\n</draft_references>`,
       );
     }
@@ -1193,9 +1194,20 @@
     return surface.querySelector('[data-testid="composer-editor"]');
   }
 
+  function isLiveProseMirrorView(editorHost, view) {
+    return Boolean(view?.state?.doc && !view.isDestroyed && !editorHost?.isDestroyed);
+  }
+
   function getProseMirrorView(editor) {
+    if (!editor) return null;
     try {
-      return editor?.pmViewDesc?.view || null;
+      // Tiptap mounts the live Editor instance directly on `view.dom.editor`
+      if (isLiveProseMirrorView(editor.editor, editor.editor?.view)) return editor.editor.view;
+      const pmDom = editor.querySelector?.(".ProseMirror");
+      if (isLiveProseMirrorView(pmDom?.editor, pmDom?.editor?.view)) return pmDom.editor.view;
+      // Fallback for legacy / custom ProseMirror mounts
+      if (isLiveProseMirrorView(null, editor.pmViewDesc?.view)) return editor.pmViewDesc.view;
+      return null;
     } catch {
       return null;
     }
@@ -1203,10 +1215,18 @@
 
   function isCursorAtEnd(editor) {
     const view = getProseMirrorView(editor);
-    if (view?.state?.selection) {
+    if (view?.state?.selection && view.state.doc) {
       const sel = view.state.selection;
       if (!sel.empty) return false;
-      return sel.to >= view.state.doc.content.size - 1;
+      const doc = view.state.doc;
+      if (sel.to >= doc.content.size) return true;
+      if (typeof doc.textBetween === "function") {
+        const trailing = doc.textBetween(sel.to, doc.content.size, "\n", (n) =>
+          n?.type?.name === "hardBreak" ? "\n" : "\uFFFC",
+        );
+        return trailing.replace(/\u200B/g, "").length === 0;
+      }
+      return sel.to >= doc.content.size - 1;
     }
     try {
       const sel = window.getSelection();
@@ -1220,56 +1240,141 @@
     }
   }
 
+  function escapeRegExp(str) {
+    return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+
+  function getAtomSourceText(node) {
+    const name = node?.type?.name || "";
+    // Never expose raw source for protected secret chips
+    if (name === "composer-secret") return "";
+    const a = node?.attrs || {};
+    if (name === "composer-skill") {
+      const skillName = typeof a.skillName === "string" ? a.skillName.trim() : "";
+      if (skillName) return `$${skillName}`;
+      return typeof a.source === "string" ? a.source.trim() : "";
+    }
+    if (typeof a.source === "string" && a.source.trim()) return a.source.trim();
+    if (name === "composer-mention" && typeof a.path === "string" && a.path.trim()) {
+      return `@${a.path.trim()}`;
+    }
+    return "";
+  }
+
   function describeAtomNode(node) {
     const name = node?.type?.name || "chip";
     const a = node?.attrs || {};
     if (name === "composer-secret") return `protected secret (${a.name || "secret"})`;
     if (name === "composer-mention") return `@file ${a.path || a.source || "file"}`;
-    if (name === "composer-skill") return `$skill ${a.skillLabel || a.skillName || a.source || "skill"}`;
+    if (name === "composer-skill") {
+      const id = a.skillName ? `$${a.skillName}` : "";
+      const label = a.skillLabel && a.skillLabel !== a.skillName ? ` (${a.skillLabel})` : "";
+      return `$skill ${id || a.skillLabel || a.source || "skill"}${label}`;
+    }
     if (name === "composer-citation") return `quoted assistant message (${a.source || "citation"})`;
     if (name === "composer-model") return `model reference (${a.model || a.source || "model"})`;
     if (name === "composer-context-reference") return `context item (${a.kind || a.source || "context"})`;
     return a.source || a.label || a.path || name;
   }
 
+  function pickNonCollidingTokenPrefix(plainText) {
+    const text = String(plainText || "");
+    if (!text.includes("{{ref")) return "ref";
+    for (let i = 1; i <= 99; i += 1) {
+      const candidate = `t3ref${i}_`;
+      if (!text.includes(`{{${candidate}`)) return candidate;
+    }
+    return `t3ref_${Date.now()}_`;
+  }
+
+  function materializeTokensAsText(text, references = []) {
+    const out = String(text || "");
+    if (!out || !Array.isArray(references) || !references.length) return out;
+    const map = new Map();
+    const tokens = [];
+    for (const r of references) {
+      if (!r?.token) continue;
+      const replacement =
+        r.node?.type?.name === "composer-secret"
+          ? ""
+          : r.node?.isInline === false && !r.sourceText
+            ? ""
+            : r.sourceText || r.label || "";
+      map.set(r.token, replacement);
+      tokens.push(r.token);
+    }
+    if (!tokens.length) return out;
+    const re = new RegExp(tokens.map(escapeRegExp).join("|"), "g");
+    return out.replace(re, (tok) => (map.has(tok) ? map.get(tok) : tok));
+  }
+
+  function buildReferencesSignature(references = []) {
+    return references
+      .map((r) => `${r.node?.type?.name || ""}|${r.sourceText || ""}|${r.label || ""}`)
+      .join("\u001F");
+  }
+
   function extractDraftWithReferences(editor) {
     const view = getProseMirrorView(editor);
     if (view?.state?.doc) {
       const doc = view.state.doc;
+      const tokenPrefix = pickNonCollidingTokenPrefix(doc.textContent || "");
       const references = [];
       let refCounter = 0;
       const paragraphs = [];
 
-      doc.forEach((block) => {
-        if (block.isTextblock) {
+      function pushAtomRef(atomNode) {
+        refCounter += 1;
+        const token = `{{${tokenPrefix}${refCounter}}}`;
+        references.push({
+          token,
+          node: atomNode,
+          label: describeAtomNode(atomNode),
+          sourceText: getAtomSourceText(atomNode),
+        });
+        return token;
+      }
+
+      // Recursively walk container blocks (lists, blockquotes, etc.) so nested $skill/@file chips are never dropped
+      function walkBlock(node) {
+        if (!node) return;
+        if (node.type?.name === "codeBlock") {
+          const lang = typeof node.attrs?.language === "string" ? node.attrs.language.trim() : "";
+          paragraphs.push(`\`\`\`${lang}\n${node.textContent || ""}\n\`\`\``);
+          return;
+        }
+        if (node.isTextblock) {
           let line = "";
-          block.forEach((child) => {
+          node.forEach((child) => {
             if (child.isText) {
               line += child.text || "";
             } else if (child.type?.name === "hardBreak") {
               line += "\n";
             } else if (child.isAtom) {
-              refCounter += 1;
-              const token = `{{ref${refCounter}}}`;
-              references.push({ token, node: child, label: describeAtomNode(child) });
-              line += token;
+              line += pushAtomRef(child);
             }
           });
           paragraphs.push(line);
-        } else if (block.isAtom) {
-          refCounter += 1;
-          const token = `{{ref${refCounter}}}`;
-          references.push({ token, node: block, label: describeAtomNode(block) });
-          paragraphs.push(token);
+        } else if (node.isAtom) {
+          paragraphs.push(pushAtomRef(node));
+        } else if (typeof node.forEach === "function") {
+          node.forEach((child) => walkBlock(child));
         } else {
-          paragraphs.push(block.textContent || "");
+          paragraphs.push(node.textContent || "");
         }
-      });
+      }
+
+      doc.forEach((block) => walkBlock(block));
 
       const text = paragraphs.join("\n").replace(/\u200B/g, "");
+      const tokenStripRe = new RegExp(`\\{\\{${escapeRegExp(tokenPrefix)}\\d+\\}\\}`, "g");
+      const textWithoutRefs = text.replace(tokenStripRe, "").trim();
       return {
         text,
+        textWithoutRefs,
+        tokenPrefix,
         references,
+        refSignature: buildReferencesSignature(references),
         originalDoc: doc,
         hasContent: text.trim().length > 0 || references.length > 0,
       };
@@ -1278,14 +1383,34 @@
     const fallback = (editor?.innerText || editor?.textContent || "").replace(/\u200B/g, "");
     return {
       text: fallback,
+      textWithoutRefs: fallback.trim(),
+      tokenPrefix: "ref",
       references: [],
+      refSignature: "",
       originalDoc: null,
       hasContent: fallback.trim().length > 0,
     };
   }
 
   function readPlainEditorText(editor) {
-    return extractDraftWithReferences(editor).text;
+    const snap = extractDraftWithReferences(editor);
+    return materializeTokensAsText(snap.text, snap.references);
+  }
+
+  function shouldTriggerAutoPredict(editor) {
+    if (!editor) return false;
+    const snap = extractDraftWithReferences(editor);
+    const body = snap.textWithoutRefs;
+    return body.length >= 6 && !snap.text.trim().startsWith("/");
+  }
+
+  function shouldApplyEnhanceResult({ startHref, currentHref, startText, startRefSig, editor }) {
+    if (startHref !== currentHref) return false;
+    if (!editor || isEditorEmpty(editor)) return false;
+    const curSnap = extractDraftWithReferences(editor);
+    if (curSnap.text !== startText) return false;
+    if (startRefSig !== undefined && curSnap.refSignature !== startRefSig) return false;
+    return true;
   }
 
   function isEditorEmpty(editor) {
@@ -1306,8 +1431,62 @@
     return (editor.innerText || editor.textContent || "").replace(/\u200B/g, "").trim().length === 0;
   }
 
+  function trySetSelectionAtEnd(tr, selectionCtor) {
+    try {
+      if (selectionCtor && typeof selectionCtor.atEnd === "function" && tr.doc) {
+        tr.setSelection(selectionCtor.atEnd(tr.doc));
+      }
+      if (typeof tr.scrollIntoView === "function") {
+        tr.scrollIntoView();
+      }
+    } catch {
+      // ignore optional selection helper errors
+    }
+  }
+
+  function replaceLiteralWithTokenSafe(text, sourceText, token, allTokens) {
+    if (!sourceText) return { text, replaced: false };
+    const escaped = escapeRegExp(sourceText);
+
+    // Protect existing placeholder token intervals from accidental modification
+    const protectedRanges = [];
+    for (const t of allTokens) {
+      if (!t) continue;
+      let from = 0;
+      while ((from = text.indexOf(t, from)) !== -1) {
+        protectedRanges.push([from, from + t.length]);
+        from += t.length;
+      }
+    }
+
+    // Separate backtick-wrapped vs bare literal regexes so:
+    // 1) backtick-wrapped "`@src/app.ts`." strips backticks cleanly even before punctuation;
+    // 2) bare "@src/app.ts." / "$apple-design:" allow trailing sentence punctuation while still blocking
+    //    prefix collisions like "$ui" inside "$ui-studio", "@app.ts" inside "@app.ts.bak" or "@app.ts:42".
+    const patterns = [
+      new RegExp(`(?<![A-Za-z0-9_\`])\`${escaped}\`(?!\`)`, "g"),
+      new RegExp(`(?<![A-Za-z0-9_])${escaped}(?![A-Za-z0-9_/-]|[.:][A-Za-z0-9_/-])`, "g"),
+    ];
+
+    for (const re of patterns) {
+      let match;
+      while ((match = re.exec(text)) !== null) {
+        const start = match.index;
+        const end = start + match[0].length;
+        const overlapsProtected = protectedRanges.some(([ps, pe]) => start < pe && end > ps);
+        if (overlapsProtected) continue;
+        return {
+          text: text.slice(0, start) + token + text.slice(end),
+          replaced: true,
+        };
+      }
+    }
+    return { text, replaced: false };
+  }
+
   function writeEnhancedWithReferences(editor, enhancedText, references = []) {
     if (!editor) return false;
+    const normalizedText = String(enhancedText || "").replace(/\r\n?/g, "\n");
     const view = getProseMirrorView(editor);
 
     if (view?.state?.schema && references.length > 0) {
@@ -1315,23 +1494,48 @@
         const schema = view.state.schema;
         const paragraphType = schema.nodes.paragraph;
         if (paragraphType) {
-          const refByToken = new Map(references.map((r) => [r.token, r.node]));
+          const refByToken = new Map(references.filter((r) => r?.token).map((r) => [r.token, r]));
+          const allTokens = references.map((r) => r?.token).filter(Boolean);
           const usedTokens = new Set();
-          const tokenRe = /(\{\{ref\d+\}\})/g;
 
-          let finalText = enhancedText;
-          const missingPrefix = [];
+          let finalText = normalizedText;
+          // Phase 1: Match missing refs that the model expanded to literal sourceText, longest-first to avoid prefix collisions
+          const expandedCandidates = references
+            .filter((r) => !finalText.includes(r.token) && r.sourceText)
+            .sort((a, b) => b.sourceText.length - a.sourceText.length);
+          for (const r of expandedCandidates) {
+            const res = replaceLiteralWithTokenSafe(finalText, r.sourceText, r.token, allTokens);
+            if (res.replaced) finalText = res.text;
+          }
+
+          // Phase 2: Separate still-missing refs into block atoms vs inline atoms
+          const missingBlockNodes = [];
+          const missingInlineTokens = [];
           for (const r of references) {
-            if (!finalText.includes(r.token)) missingPrefix.push(r.token);
+            if (finalText.includes(r.token)) continue;
+            if (r.node?.isInline === false) {
+              missingBlockNodes.push(r);
+            } else {
+              missingInlineTokens.push(r.token);
+            }
           }
-          if (missingPrefix.length > 0) {
-            finalText = `${missingPrefix.join(" ")} ${finalText}`;
+          if (missingInlineTokens.length > 0) {
+            finalText = `${missingInlineTokens.join(" ")} ${finalText}`;
           }
+
+          const tokenPattern = allTokens.map(escapeRegExp).join("|");
+          const tokenRe = new RegExp(`(${tokenPattern})`, "g");
 
           const lines = finalText.split("\n");
           const blockNodes = [];
+          for (const r of missingBlockNodes) {
+            blockNodes.push(r.node);
+            usedTokens.add(r.token);
+          }
+
           for (const line of lines) {
-            const inlineNodes = [];
+            let inlineNodes = [];
+            let emittedBlockInLine = false;
             let lastIdx = 0;
             tokenRe.lastIndex = 0;
             let match;
@@ -1341,11 +1545,31 @@
                 if (seg) inlineNodes.push(schema.text(seg));
               }
               const tok = match[1];
-              const refNode = refByToken.get(tok);
-              if (refNode && !usedTokens.has(tok) && refNode.isInline) {
-                inlineNodes.push(refNode);
+              const ref = refByToken.get(tok);
+              const refNode = ref?.node;
+              if (refNode && !usedTokens.has(tok)) {
+                if (refNode.isInline === false) {
+                  if (inlineNodes.length > 0) {
+                    blockNodes.push(paragraphType.create(null, inlineNodes));
+                    inlineNodes = [];
+                  }
+                  blockNodes.push(refNode);
+                  emittedBlockInLine = true;
+                } else {
+                  inlineNodes.push(refNode);
+                }
                 usedTokens.add(tok);
-              } else if (!refNode) {
+              } else if (ref && usedTokens.has(tok)) {
+                // Model emitted duplicate token: degrade non-secret inline duplicate to readable text;
+                // block atoms without sourceText (e.g. horizontalRule) drop silently to avoid leaking internal node names.
+                const fallbackText =
+                  ref.node?.type?.name === "composer-secret"
+                    ? ""
+                    : ref.node?.isInline === false && !ref.sourceText
+                      ? ""
+                      : ref.sourceText || ref.label || "";
+                if (fallbackText) inlineNodes.push(schema.text(fallbackText));
+              } else if (!ref) {
                 inlineNodes.push(schema.text(tok));
               }
               lastIdx = match.index + tok.length;
@@ -1354,11 +1578,18 @@
               const tail = line.slice(lastIdx);
               if (tail) inlineNodes.push(schema.text(tail));
             }
-            blockNodes.push(paragraphType.create(null, inlineNodes));
+            if (inlineNodes.length > 0 || !emittedBlockInLine) {
+              blockNodes.push(paragraphType.create(null, inlineNodes));
+            }
+          }
+
+          if (blockNodes.length === 0) {
+            blockNodes.push(paragraphType.create(null, []));
           }
 
           const newDoc = schema.topNodeType.create(null, blockNodes);
           const tr = view.state.tr.replaceWith(0, view.state.doc.content.size, newDoc.content);
+          trySetSelectionAtEnd(tr, view.state.selection?.constructor);
           view.dispatch(tr);
           editor.focus({ preventScroll: true });
           return true;
@@ -1368,7 +1599,7 @@
       }
     }
 
-    return replaceEditorPlainText(editor, enhancedText);
+    return replaceEditorPlainText(editor, materializeTokensAsText(normalizedText, references));
   }
 
   function restoreOriginalSnapshot(editor, snapshot) {
@@ -1377,6 +1608,7 @@
     if (view?.state && snapshot.originalDoc) {
       try {
         const tr = view.state.tr.replaceWith(0, view.state.doc.content.size, snapshot.originalDoc.content);
+        trySetSelectionAtEnd(tr, view.state.selection?.constructor);
         view.dispatch(tr);
         editor.focus({ preventScroll: true });
         return true;
@@ -1384,12 +1616,60 @@
         // fallback below
       }
     }
-    return replaceEditorPlainText(editor, snapshot.text || "");
+    return replaceEditorPlainText(editor, materializeTokensAsText(snapshot.text || "", snapshot.references || []));
+  }
+
+  // Walk strictly along the trailing lastChild chain; never backtrack into earlier paragraphs
+  function findTrailingTextblockEndPos(doc) {
+    let cur = doc;
+    let endPos = doc.content.size;
+    while (cur && !cur.isTextblock) {
+      let lastChild = cur.lastChild;
+      if (!lastChild && typeof cur.forEach === "function") {
+        cur.forEach((child) => {
+          lastChild = child;
+        });
+      }
+      if (!lastChild || lastChild.isAtom) return null;
+      cur = lastChild;
+      // Entering the lastChild's interior steps back by 1 for the closing token of its wrapper
+      endPos -= 1;
+    }
+    return cur?.isTextblock ? { pos: endPos, isCodeBlock: cur.type?.name === "codeBlock" } : null;
+  }
+
+  function appendParagraphLines(tr, schema, lines) {
+    const paragraphType = schema?.nodes?.paragraph;
+    if (!paragraphType) return false;
+    for (const line of lines) {
+      const para = paragraphType.create(null, line ? [schema.text(line)] : []);
+      tr.insert(tr.doc.content.size, para);
+    }
+    return true;
   }
 
   function replaceEditorPlainText(editor, nextText) {
     if (!editor) return false;
+    const normalized = String(nextText ?? "").replace(/\r\n?/g, "\n");
     editor.focus({ preventScroll: true });
+    // Prefer ProseMirror transaction so multi-line text splits into valid paragraphs
+    try {
+      const view = getProseMirrorView(editor);
+      if (view?.state?.schema?.nodes?.paragraph && view.dispatch) {
+        const schema = view.state.schema;
+        const paragraphType = schema.nodes.paragraph;
+        const blocks = normalized
+          .split("\n")
+          .map((line) => paragraphType.create(null, line ? [schema.text(line)] : []));
+        const newDoc = schema.topNodeType.create(null, blocks);
+        const tr = view.state.tr.replaceWith(0, view.state.doc.content.size, newDoc.content);
+        trySetSelectionAtEnd(tr, view.state.selection?.constructor);
+        view.dispatch(tr);
+        return true;
+      }
+    } catch {
+      // fallback to execCommand below
+    }
     try {
       const sel = window.getSelection();
       if (sel) {
@@ -1397,19 +1677,9 @@
         range.selectNodeContents(editor);
         sel.removeAllRanges();
         sel.addRange(range);
-        if (document.execCommand("insertText", false, nextText)) {
+        if (document.execCommand("insertText", false, normalized)) {
           return true;
         }
-      }
-    } catch {
-      // fallback
-    }
-    try {
-      const view = getProseMirrorView(editor);
-      if (view?.state && view.dispatch) {
-        const tr = view.state.tr.insertText(nextText, 0, view.state.doc.content.size);
-        view.dispatch(tr);
-        return true;
       }
     } catch {
       // ignore
@@ -1419,7 +1689,42 @@
 
   function appendEditorText(editor, suffixText) {
     if (!editor || !suffixText) return false;
+    const normalized = String(suffixText).replace(/\r\n?/g, "\n");
     editor.focus({ preventScroll: true });
+    // Prefer ProseMirror transaction targeting the trailing textblock's interior (never doc.content.size)
+    try {
+      const view = getProseMirrorView(editor);
+      if (view?.state?.doc && view.dispatch) {
+        const doc = view.state.doc;
+        const schema = view.state.schema;
+        const trailing = findTrailingTextblockEndPos(doc);
+        if (trailing) {
+          const tr = view.state.tr;
+          if (trailing.isCodeBlock || !normalized.includes("\n")) {
+            tr.insertText(normalized, trailing.pos, trailing.pos);
+          } else {
+            const lines = normalized.split("\n");
+            if (lines[0]) tr.insertText(lines[0], trailing.pos, trailing.pos);
+            if (lines.length > 1) {
+              appendParagraphLines(tr, schema, lines.slice(1));
+            }
+          }
+          trySetSelectionAtEnd(tr, view.state.selection?.constructor);
+          view.dispatch(tr);
+          return true;
+        }
+        // Trailing block atom or container without trailing textblock: append new paragraph(s) at doc end
+        if (schema?.nodes?.paragraph) {
+          const tr = view.state.tr;
+          appendParagraphLines(tr, schema, normalized.split("\n"));
+          trySetSelectionAtEnd(tr, view.state.selection?.constructor);
+          view.dispatch(tr);
+          return true;
+        }
+      }
+    } catch {
+      // fallback to execCommand below
+    }
     try {
       const sel = window.getSelection();
       if (sel) {
@@ -1428,20 +1733,9 @@
         range.collapse(false);
         sel.removeAllRanges();
         sel.addRange(range);
-        if (document.execCommand("insertText", false, suffixText)) {
+        if (document.execCommand("insertText", false, normalized)) {
           return true;
         }
-      }
-    } catch {
-      // fallback
-    }
-    try {
-      const view = getProseMirrorView(editor);
-      if (view?.state && view.dispatch) {
-        const end = view.state.doc.content.size;
-        const tr = view.state.tr.insertText(suffixText, end, end);
-        view.dispatch(tr);
-        return true;
       }
     } catch {
       // ignore
@@ -2608,12 +2902,12 @@
       if (!currentPrediction) return false;
       const curEditor = getEditor(surface);
       if (!curEditor) return false;
-      const curText = readPlainEditorText(curEditor);
-      if (currentPredictionMode === "next_turn" && !curText.trim()) {
+      if (currentPredictionMode === "next_turn" && isEditorEmpty(curEditor)) {
         const ok = replaceEditorPlainText(curEditor, currentPrediction);
         clearPrediction();
         return ok;
       }
+      const curText = readPlainEditorText(curEditor);
       const needsSpace =
         curText.length > 0 &&
         /[A-Za-z0-9]$/.test(curText) &&
@@ -2636,9 +2930,15 @@
 
       const curEditor = getEditor(surface);
       const snapshot = extractDraftWithReferences(curEditor);
+      const startHref = location.href;
+      const startText = snapshot.text;
       const rawText = snapshot.text.trim();
       if (!rawText) {
         showToast("请先输入一些提示词草稿");
+        return;
+      }
+      if (snapshot.references.length > 0 && !snapshot.textWithoutRefs) {
+        showToast("请在技能或文件引用后再输入具体需求，再点击增强");
         return;
       }
 
@@ -2678,9 +2978,23 @@
           showErrorCard("提示词增强失败", "模型返回为空或无效，已保留原草稿。");
           return;
         }
-        if (isEditorEmpty(getEditor(surface))) return;
+        const latestEditor = getEditor(surface);
+        if (
+          !shouldApplyEnhanceResult({
+            startHref,
+            currentHref: location.href,
+            startText,
+            startRefSig: snapshot.refSignature,
+            editor: latestEditor,
+          })
+        ) {
+          if (location.href === startHref && !isEditorEmpty(latestEditor)) {
+            showToast("草稿已修改，已取消自动覆写");
+          }
+          return;
+        }
         lastOriginalSnapshot = snapshot;
-        const ok = writeEnhancedWithReferences(getEditor(surface), enhanced, snapshot.references);
+        const ok = writeEnhancedWithReferences(latestEditor, enhanced, snapshot.references);
         if (ok) {
           undoBtn.style.display = "inline-flex";
           const refNote = snapshot.references.length ? ` · 已保留 ${snapshot.references.length} 个引用` : "";
@@ -2707,10 +3021,11 @@
         predictAbort = null;
       }
       const curEditor = getEditor(surface);
+      const startHref = location.href;
       const raw = readPlainEditorText(curEditor);
       const trimmed = raw.trim();
 
-      const isNextTurn = trimmed.length === 0;
+      const isNextTurn = isEditorEmpty(curEditor);
       if (isNextTurn && !manual) return;
       if (!isNextTurn && trimmed.length < (manual ? 2 : 6)) {
         if (manual) showToast("请先输入至少几个字，或清空输入框预测下一句");
@@ -2755,6 +3070,7 @@
           signal: ctrl.signal,
         });
         if (ctrl.signal.aborted) return;
+        if (location.href !== startHref) return;
         if (readPlainEditorText(getEditor(surface)) !== raw) return;
         const parsed = parsePredictedIntent(rawOut);
         if (parsed) {
@@ -2918,7 +3234,7 @@
         predictAbort = null;
       }
       clearTimeout(predictDebounceTimer);
-      if (settings.autoPredict && curText.trim().length >= 6 && !curText.trim().startsWith("/")) {
+      if (settings.autoPredict && shouldTriggerAutoPredict(curEditor)) {
         predictDebounceTimer = setTimeout(() => {
           void runPredict(false);
         }, settings.predictDebounceMs || 1200);
@@ -2959,6 +3275,18 @@
       buildEffortSliderSteps,
       extractHttpCode,
       getAcceptKeyLabel,
+      getProseMirrorView,
+      isCursorAtEnd,
+      extractDraftWithReferences,
+      writeEnhancedWithReferences,
+      restoreOriginalSnapshot,
+      replaceEditorPlainText,
+      appendEditorText,
+      readPlainEditorText,
+      materializeTokensAsText,
+      isEditorEmpty,
+      shouldTriggerAutoPredict,
+      shouldApplyEnhanceResult,
     };
   }
 
