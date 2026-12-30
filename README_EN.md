@@ -1,26 +1,50 @@
-# T3 Composer Assist
+<div align="center">
 
-> English | [简体中文](./README.md)
+# ✨ T3 Composer Assist
 
-A zero-dependency composer enhancement plugin for **T3 Code Desktop** — **no `app.asar` modification, keeps official code signatures 100% intact, and requires no separate API keys**. It reuses the providers you have already configured in T3 Code and integrates natively into the composer action bar.
+**Zero-dependency prompt enhancer, intent predictor & smooth reasoning-effort slider for T3 Code Desktop**
+
+No `app.asar` modification · Keeps code signatures intact · No extra API keys · Reuses your configured providers
+
+<p>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-7c3aed?style=flat-square" alt="License: MIT" /></a>
+  <img src="https://img.shields.io/badge/Node-%3E%3D18-0284c7?style=flat-square" alt="Node >= 18" />
+  <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-059669?style=flat-square" alt="Platforms" />
+  <img src="https://img.shields.io/badge/Dependencies-0-f59e0b?style=flat-square" alt="Zero Dependencies" />
+  <a href="https://github.com/panda-z519/t3-composer-assist/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/panda-z519/t3-composer-assist/ci.yml?style=flat-square&label=CI" alt="CI Status" /></a>
+</p>
+
+<p>
+  <a href="./README.md">简体中文</a> · <strong>English</strong>
+</p>
+
+<p>
+  <a href="#features">Features</a> ·
+  <a href="#quick-install">Quick Install</a> ·
+  <a href="#everyday-commands">Commands</a> ·
+  <a href="./SECURITY.md">Security</a> ·
+  <a href="./CONTRIBUTING.md">Contributing</a>
+</p>
+
+</div>
+
+---
 
 > **Disclaimer**: This is an independent community open-source project and is not affiliated with the official T3 Code team. All requests go strictly through your local authenticated T3 Code backend; the plugin sends zero external network requests. See [SECURITY.md](./SECURITY.md).
 
+<br />
+
 ## Features
 
-- **✨ Prompt Enhancer (`⌥E` / `Alt+E`)**
-  - Preserves your original intent, request type (questions stay questions), identifiers, paths, and error strings without hallucinating unmentioned libraries or steps.
-  - Losslessly preserves ProseMirror inline chips (`@file`, `$skill`, citations, protected secrets) via placeholder round-tripping and provides one-click **Undo (`↩ 原文`)** that auto-clears when you send or empty the composer.
-  - Grounded with the latest 1–2 turns of sanitized conversation and workspace hints (automatically redacts common API keys / Bearer tokens).
-- **⚡ Inline Continuation & Next-Turn Intent Prediction**
-  - Predicts mid-typing completions or guesses your next follow-up when the composer is empty (with one-click regenerate `↻`).
-  - Top-level `window` capture interception prevents T3 built-in `Tab` handlers from stealing prediction acceptance (configurable: `Tab`, `⌥Tab` / `Alt+Tab`, or `→` at line end).
-- **🎛️ Zero-Friction Reasoning Effort Slider**
-  - Reads T3's official model capability descriptor dynamically to expose the real supported effort levels or thinking toggle for the selected model.
-  - Smooth pixel-following pointer drag with gentle snap-to-tick on release, plus click-on-tick and keyboard arrow support.
-- **🛡️ Safe, Reversible Architecture**
-  - Uses T3 Desktop's built-in `customFrontend.directory` setting by extracting `app.asar` read-only into `~/.t3/plugins/t3-composer-assist/frontend` with atomic `staging` swap and syntax verification before switching.
-  - Protects existing `customFrontend` configurations (requires `--force` to override and restores your original setting on `uninstall`).
+| Module | Highlights |
+| :---: | :--- |
+| **✨ Prompt Enhancer**<br />`⌥E` / `Alt+E` | Preserves your original intent, request type (questions stay questions), identifiers, paths, and error strings without hallucinating unmentioned libraries or steps. Losslessly keeps ProseMirror inline chips (`@file`, `$skill`, citations, secrets) and provides one-click **Undo (`↩ 原文`)** that auto-clears on send/empty. |
+| **⚡ Intent & Continuation**<br />`Tab` / `⌥Tab` / `→` | Mid-typing completion plus empty-composer next-turn prediction (with one-click regenerate `↻`). Top-level `window` capture interception prevents T3 built-in `Tab` handlers from stealing prediction acceptance while passing `Tab` through normally when idle. |
+| **🎛️ Effort Slider**<br />Zero-Friction Drag | Reads T3's official model capability descriptor dynamically to expose real reasoning levels or thinking toggles. Smooth pixel-following pointer drag with gentle snap-to-tick on release, plus click-on-tick and arrow-key support. |
+| **🧩 Native-Grade UI**<br />Non-Blocking Alerts | Minimal toolbar controls with a refined sliders settings button and status indicator, adapting seamlessly to light/dark themes. Structured error cards sit safely above the composer with `HTTP` status badges, one-click model switcher, expand, and copy. |
+| **🛡️ Safe & Reversible**<br />Atomic Swap | Uses T3 Desktop's built-in `customFrontend.directory` setting by extracting `app.asar` read-only into an isolated directory, verifying syntax in `staging` before atomic swap, and preserving any existing `customFrontend` on uninstall. |
+
+<br />
 
 ## Quick Install
 
@@ -54,6 +78,8 @@ node bin/cli.mjs install
 
 Restart **T3 Code** after installation (or press `⌘R` / `Ctrl+R` if a custom frontend was already enabled).
 
+<br />
+
 ## Everyday Commands
 
 ```bash
@@ -73,12 +99,23 @@ node ~/.t3/plugins/t3-composer-assist/bin/cli.mjs autoupdate enable
 node ~/.t3/plugins/t3-composer-assist/bin/cli.mjs uninstall
 ```
 
-## Contributing & Security
+| Flag | Description |
+| :---: | :--- |
+| `--app "<path>"` | Manually specify T3 Code app bundle or `app.asar` path |
+| `--force` | Override an existing `customFrontend` entry (backed up and restored on uninstall) |
+| `--version` / `-v` | Print current plugin version |
 
-- [CONTRIBUTING.md](./CONTRIBUTING.md)
-- [SECURITY.md](./SECURITY.md)
-- [CHANGELOG.md](./CHANGELOG.md)
+---
 
-## License
+<div align="center">
 
-[MIT](./LICENSE)
+<p>
+  <a href="./CONTRIBUTING.md">Contributing</a> ·
+  <a href="./SECURITY.md">Security</a> ·
+  <a href="./CHANGELOG.md">Changelog</a> ·
+  <a href="./LICENSE">MIT License</a>
+</p>
+
+<sub>Copyright © 2026 panda-z519 · Built for T3 Code Desktop</sub>
+
+</div>
