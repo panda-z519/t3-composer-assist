@@ -321,7 +321,7 @@ function patchComposerSpeechButton(assetsDir) {
     `cleanupPrepared:((globalThis.__T3CA_BRIDGE__=globalThis.__T3CA_BRIDGE__||{})._envTarget={environmentId:${inputVar}?.environmentId??null,prepared:${preparedVar}},${preparedVar}),`,
   );
 
-  const code = found.code.replace(re, replacement);
+  const code = found.code.replace(re, () => replacement);
   fs.writeFileSync(found.filePath, code, "utf8");
   return { file: found.fileName, inputVar, preparedVar };
 }
@@ -382,6 +382,39 @@ function patchOwnerWindow(assetsDir) {
   code = code.slice(0, fallbackExportIdx) + snippet + code.slice(fallbackExportIdx);
   fs.writeFileSync(found.filePath, code, "utf8");
   return { file: found.fileName, registryVar, envDataVar, providersStoreVar, runMutVar, preparedFnVar, modelOptsFnVar };
+}
+
+// Optional 4th read-only hook: taps T3's ChatView prompt-suggestion hook to read authoritative thread.latestRun & runtime status.
+// Gracefully returns null if future T3 versions refactor ChatView (plugin automatically falls back to DOM edge detection).
+export function patchChatViewThreadState(assetsDir) {
+  const re =
+    /(function ([A-Za-z0-9_$]+)\(([A-Za-z0-9_$]+),([A-Za-z0-9_$]+),([A-Za-z0-9_$]+)\)\{)(let [A-Za-z0-9_$]+=[A-Za-z0-9_$]+\.c\(\d+\),[A-Za-z0-9_$]+=[A-Za-z0-9_$]+\(\)\.get\(\3\)\?\.settings\.promptSuggestionsEnabled===!0,)/;
+  const files = fs.readdirSync(assetsDir).filter((f) => f.endsWith(".js"));
+  const preferred = files.filter((f) => f.startsWith("ChatView-"));
+  const others = files.filter((f) => !f.startsWith("ChatView-"));
+
+  for (const name of [...preferred, ...others]) {
+    const fullPath = path.join(assetsDir, name);
+    const code = fs.readFileSync(fullPath, "utf8");
+    if (!code.includes("promptSuggestionsEnabled")) continue;
+    const match = code.match(re);
+    if (!match) continue;
+
+    const fnName = match[2];
+    const envVar = match[3];
+    const threadVar = match[4];
+    const injectedHead = `${match[1]}globalThis.__T3CA_BRIDGE__?.reportThreadState?.(${envVar},${threadVar});${match[6]}`;
+    let nextCode = code.replace(re, () => injectedHead);
+    const exportIdx = nextCode.lastIndexOf("\nexport{");
+    const fallbackExportIdx = exportIdx !== -1 ? exportIdx : nextCode.lastIndexOf("export{");
+    if (fallbackExportIdx === -1) continue;
+
+    const flagSnippet = `;globalThis.__T3CA_BRIDGE__=Object.assign(globalThis.__T3CA_BRIDGE__||{},{hasThreadStateHook:!0});`;
+    nextCode = nextCode.slice(0, fallbackExportIdx) + flagSnippet + nextCode.slice(fallbackExportIdx);
+    fs.writeFileSync(fullPath, nextCode, "utf8");
+    return { file: name, fnName, envVar, threadVar, originalCode: code };
+  }
+  return null;
 }
 
 function verifyPatchedSyntax(stagingDir, patchedAssetNames) {
@@ -523,6 +556,7 @@ export function doInstall({ appPathArg, skipSettings = false, force = false, pat
   let p1;
   let p2;
   let p3;
+  let p4 = null;
   let count = 0;
 
   try {
@@ -537,8 +571,20 @@ export function doInstall({ appPathArg, skipSettings = false, force = false, pat
     p1 = patchAttachmentImage(assetsDir);
     p2 = patchComposerSpeechButton(assetsDir);
     p3 = patchOwnerWindow(assetsDir);
-
     verifyPatchedSyntax(paths.stagingDir, [p1.file, p2.file, p3.file]);
+
+    // Optional 4th hook: validate independently so any syntax surprise degrades cleanly to DOM mode
+    const rawP4 = patchChatViewThreadState(assetsDir);
+    if (rawP4) {
+      try {
+        verifyPatchedSyntax(paths.stagingDir, [rawP4.file]);
+        p4 = { file: rawP4.file, fnName: rawP4.fnName, envVar: rawP4.envVar, threadVar: rawP4.threadVar };
+      } catch {
+        fs.writeFileSync(path.join(assetsDir, rawP4.file), rawP4.originalCode, "utf8");
+        p4 = null;
+      }
+    }
+
     atomicSwapFrontend(paths.stagingDir, paths.frontendDir, paths.backupFrontendDir);
   } catch (err) {
     fs.rmSync(paths.stagingDir, { recursive: true, force: true });
@@ -565,15 +611,25 @@ export function doInstall({ appPathArg, skipSettings = false, force = false, pat
     asarSize: stat.size,
     frontendDir: paths.frontendDir,
     previousCustomFrontend,
-    hooks: { attachmentImage: p1, composerSpeechButton: p2, ownerWindow: p3 },
+    hooks: {
+      attachmentImage: p1,
+      composerSpeechButton: p2,
+      ownerWindow: p3,
+      chatViewThreadState: p4,
+    },
   };
   fs.writeFileSync(paths.metaPath, JSON.stringify(meta, null, 2) + "\n", "utf8");
 
   console.log(`已原子同步前端文件 ${count} 个 -> ${paths.frontendDir}`);
-  console.log("三处桥接钩子注入并通过语法校验：");
+  console.log("桥接钩子注入并通过语法校验：");
   console.log(`  1. ${p1.file} (postProcess=${p1.kkName}, runner=${p1.pqName})`);
   console.log(`  2. ${p2.file} (env=${p2.inputVar}, prepared=${p2.preparedVar})`);
   console.log(`  3. ${p3.file} (registry=${p3.registryVar}, envData=${p3.envDataVar}, mut=${p3.runMutVar}, modelOpts=${p3.modelOptsFnVar || "none"})`);
+  if (p4) {
+    console.log(`  4. ${p4.file} (threadState=${p4.fnName}, env=${p4.envVar}, thread=${p4.threadVar})`);
+  } else {
+    console.log("  4. ChatView 线程状态钩子未命中（已自动降级为 DOM 边沿检测模式）");
+  }
   if (!skipSettings) {
     console.log(`已启用 desktop-settings.json -> customFrontend.directory = ${paths.frontendDir}`);
   }

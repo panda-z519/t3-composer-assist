@@ -9,6 +9,10 @@
 
   const STORAGE_KEY = "t3ca:settings:v3";
   const LEGACY_STORAGE_KEYS = ["t3ca:settings:v2", "t3ca:settings:v1"];
+  const CACHE_STORAGE_KEY = "t3ca:next_turn_cache:v1";
+  const NEXT_TURN_CACHE_MAX = 30;
+  const NEXT_TURN_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+  const FRESH_RUN_WINDOW_MS = 5 * 60 * 1000;
   const DEFAULT_SETTINGS = {
     modelMode: "follow", // "follow" | "t3_default" | "specific"
     specificInstanceId: "",
@@ -16,6 +20,9 @@
     effortMode: "default", // "default" | "prefer_low" | "specific"
     effortOptionId: "",
     effortValue: "", // string or "true"/"false" for boolean thinking
+    predictModelMode: "same_low", // "same_low" | "same" | "specific"
+    predictSpecificInstanceId: "",
+    predictSpecificModel: "",
     acceptKey: "tab", // "tab" | "alt_tab" | "arrow_right"
     enhancePreset: "balanced", // "balanced" | "structured" | "concise" | "custom"
     customEnhancePrompt: "",
@@ -470,6 +477,147 @@
 
   function getBridge() {
     return window.__T3CA_BRIDGE__ || null;
+  }
+
+  // Authoritative read-only thread state hub populated by optional ChatView hook (falls back gracefully to DOM)
+  const ACTIVE_RUN_STATUSES = new Set(["running", "queued", "pending", "connecting", "streaming", "stopping", "in_progress"]);
+  const NON_COMPLETED_TERMINAL_STATUSES = new Set([
+    "failed",
+    "error",
+    "interrupted",
+    "cancelled",
+    "canceled",
+    "aborted",
+    "stopped",
+    "timeout",
+    "timed_out",
+  ]);
+  const threadStatesById = new Map();
+  const threadStateSignatures = new Map();
+  const threadStateListeners = new Set();
+
+  function extractThreadIdFromHref(href) {
+    const raw = String(href || "");
+    const m = raw.match(/\/threads\/[^/?#]+\/([^/?#]+)/);
+    if (!m) return "";
+    try {
+      return decodeURIComponent(m[1]);
+    } catch {
+      return m[1];
+    }
+  }
+
+  function normalizeThreadStateSnapshot(envId, thread) {
+    if (!thread || typeof thread.id !== "string" || !thread.id) return null;
+    const lr = thread.latestRun;
+    return {
+      environmentId: typeof envId === "string" ? envId : null,
+      threadId: thread.id,
+      activeRunId: thread.runtime?.activeRunId ?? null,
+      runtimeStatus: typeof thread.runtime?.status === "string" ? thread.runtime.status : null,
+      latestRun: lr
+        ? {
+            runId: typeof lr.runId === "string" ? lr.runId : null,
+            status: typeof lr.status === "string" ? lr.status : null,
+            startedAt: typeof lr.startedAt === "string" ? lr.startedAt : null,
+            completedAt: typeof lr.completedAt === "string" ? lr.completedAt : null,
+            assistantMessageId: typeof lr.assistantMessageId === "string" ? lr.assistantMessageId : null,
+          }
+        : null,
+      reportedAt: Date.now(),
+    };
+  }
+
+  function isThreadStateRunning(state) {
+    if (!state) return false;
+    if (state.activeRunId) return true;
+    const rt = String(state.runtimeStatus || "").toLowerCase();
+    if (rt && ACTIVE_RUN_STATUSES.has(rt)) return true;
+    const lr = state.latestRun;
+    if (!lr) return false;
+    const st = String(lr.status || "").toLowerCase();
+    if (st && ACTIVE_RUN_STATUSES.has(st)) return true;
+    if (lr.completedAt === null && st && !NON_COMPLETED_TERMINAL_STATUSES.has(st) && st !== "completed") {
+      return true;
+    }
+    return false;
+  }
+
+  function isFreshCompletedRun(latestRun, now = Date.now(), freshWindowMs = FRESH_RUN_WINDOW_MS) {
+    if (!latestRun) return false;
+    const st = String(latestRun.status || "").toLowerCase();
+    if (ACTIVE_RUN_STATUSES.has(st) || NON_COMPLETED_TERMINAL_STATUSES.has(st)) return false;
+    if (!latestRun.completedAt) return false;
+    const completedMs = Date.parse(latestRun.completedAt);
+    if (!Number.isFinite(completedMs)) return false;
+    const ageMs = now - completedMs;
+    return ageMs >= -30_000 && ageMs <= freshWindowMs;
+  }
+
+  function registerThreadStateBridge() {
+    const bridge = (window.__T3CA_BRIDGE__ = window.__T3CA_BRIDGE__ || {});
+    bridge.reportThreadState = (envId, thread) => {
+      try {
+        const snap = normalizeThreadStateSnapshot(envId, thread);
+        if (!snap) return;
+        const lr = snap.latestRun;
+        const sig = [
+          snap.environmentId || "",
+          snap.activeRunId || "",
+          snap.runtimeStatus || "",
+          lr?.runId || "",
+          lr?.status || "",
+          lr?.completedAt || "",
+          lr?.assistantMessageId || "",
+        ].join("|");
+        const prevSig = threadStateSignatures.get(snap.threadId);
+        threadStatesById.set(snap.threadId, snap);
+        if (threadStatesById.size > 40) {
+          const oldest = threadStatesById.keys().next().value;
+          if (oldest && oldest !== snap.threadId) {
+            threadStatesById.delete(oldest);
+            threadStateSignatures.delete(oldest);
+          }
+        }
+        if (prevSig === sig) return;
+        threadStateSignatures.set(snap.threadId, sig);
+        // Always notify asynchronously outside React render
+        queueMicrotask(() => {
+          for (const fn of [...threadStateListeners]) {
+            try {
+              fn(snap);
+            } catch {
+              // isolate listener errors
+            }
+          }
+        });
+      } catch {
+        // Never allow probe errors to penetrate host React render
+      }
+    };
+  }
+  registerThreadStateBridge();
+
+  function resolveThreadStateForSurface(surface, href = location.href) {
+    if (!surface || threadStatesById.size === 0) return null;
+    const inSidePane = Boolean(surface.closest?.("[data-side-chat-pane]"));
+    if (!inSidePane) {
+      const threadId = extractThreadIdFromHref(href);
+      if (threadId && threadStatesById.has(threadId)) {
+        return threadStatesById.get(threadId);
+      }
+      return null;
+    }
+    // Side chat pane does not update location.href: match strictly by its own latest assistant message ID
+    const scope = surface.closest("[data-side-chat-pane]");
+    const nodes = Array.from(scope?.querySelectorAll?.('[data-message-role="assistant"][data-message-id]') || []);
+    const lastId = nodes.length ? nodes[nodes.length - 1].getAttribute("data-message-id") : "";
+    if (lastId) {
+      for (const snap of threadStatesById.values()) {
+        if (snap.latestRun?.assistantMessageId === lastId) return snap;
+      }
+    }
+    return null;
   }
 
   function injectStyles() {
@@ -1548,7 +1696,7 @@
     }
   }
 
-  function getLatestAssistantTurnKey(surface, href = location.href) {
+  function getLatestAssistantInfo(surface) {
     if (!surface) return null;
     const scope =
       surface.closest?.("[data-side-chat-pane]") ||
@@ -1568,9 +1716,7 @@
     }
     if (!lastNode || lastNode.role !== "assistant") return null;
 
-    const bodyEl =
-      lastNode.el.querySelector?.("[data-assistant-citation-source]") ||
-      lastNode.el;
+    const bodyEl = lastNode.el.querySelector?.("[data-assistant-citation-source]") || lastNode.el;
     const text = stripCodeAndToolNoise(bodyEl.innerText || bodyEl.textContent || "");
     if (!text) return null;
 
@@ -1578,14 +1724,32 @@
       lastNode.el.getAttribute?.("data-message-id") ||
       lastNode.el.getAttribute?.("data-timeline-row-id") ||
       "";
-    // When a stable message/row ID exists, key strictly by href + msgId so cosmetic UI mutations
-    // (copy button text, collapsed thinking blocks, Mermaid render) never re-trigger auto-prediction.
-    if (msgId) {
-      return `${href}::id:${msgId}`;
+    return { msgId, text };
+  }
+
+  function isAssistantDomAlignedWithRun(surface, latestRun) {
+    const info = getLatestAssistantInfo(surface);
+    if (!info) return false;
+    const expectedId = latestRun?.assistantMessageId;
+    if (expectedId && info.msgId && info.msgId !== expectedId) {
+      return false;
     }
-    const head = text.slice(0, 48);
-    const tail = text.slice(-48);
-    return `${href}::txt:${text.length}::${head}::${tail}`;
+    return true;
+  }
+
+  function getLatestAssistantTurnKey(surface, href = location.href) {
+    const info = getLatestAssistantInfo(surface);
+    if (!info) return null;
+    const inSidePane = Boolean(surface.closest?.("[data-side-chat-pane]"));
+    const threadId = inSidePane ? "" : extractThreadIdFromHref(href);
+    const scopePrefix = inSidePane ? "side" : threadId ? `thread:${threadId}` : String(href || "");
+    // Prefer port/query-independent threadId + msgId so 24h persisted cache survives restarts and query tweaks
+    if (info.msgId) {
+      return `${scopePrefix}::id:${info.msgId}`;
+    }
+    const head = info.text.slice(0, 48);
+    const tail = info.text.slice(-48);
+    return `${scopePrefix}::txt:${info.text.length}::${head}::${tail}`;
   }
 
   function shouldAutoPredictNextTurn({
@@ -2135,27 +2299,39 @@
     return steps;
   }
 
-  function resolveEffortOptionsForModel(instanceId, modelSlug) {
+  function pickLowestEffortOption(desc) {
+    if (!desc) return { options: undefined, effortLabel: "", descriptor: null };
+    if (desc.type === "boolean") {
+      return {
+        options: [{ id: desc.optionId, value: false }],
+        effortLabel: "关闭思考（极速）",
+        descriptor: desc,
+      };
+    }
+    const priority = ["minimal", "low", "none", "fast", "medium"];
+    const picked =
+      priority.map((id) => desc.choices.find((c) => c.value.toLowerCase() === id)).find(Boolean) ||
+      desc.choices[0];
+    if (picked) {
+      return {
+        options: [{ id: desc.optionId, value: picked.value }],
+        effortLabel: `${picked.label}（自动低档）`,
+        descriptor: desc,
+      };
+    }
+    return { options: undefined, effortLabel: "模型默认", descriptor: desc };
+  }
+
+  function resolveEffortOptionsForModel(instanceId, modelSlug, { forceLowest = false } = {}) {
     const desc = getEffortDescriptorForModel(instanceId, modelSlug);
     if (!desc) return { options: undefined, effortLabel: "", descriptor: null };
 
-    if (settings.effortMode === "prefer_low") {
-      if (desc.type === "boolean") {
+    if (forceLowest || settings.effortMode === "prefer_low") {
+      const low = pickLowestEffortOption(desc);
+      if (low.options !== undefined) {
         return {
-          options: [{ id: desc.optionId, value: false }],
-          effortLabel: "关闭思考（更快）",
-          descriptor: desc,
-        };
-      }
-      const priority = ["low", "minimal", "none", "fast", "medium"];
-      const picked =
-        priority.map((id) => desc.choices.find((c) => c.value.toLowerCase() === id)).find(Boolean) ||
-        desc.choices[0];
-      if (picked) {
-        return {
-          options: [{ id: desc.optionId, value: picked.value }],
-          effortLabel: `${picked.label}（优先低）`,
-          descriptor: desc,
+          ...low,
+          effortLabel: forceLowest ? low.effortLabel : low.effortLabel.replace("自动低档", "优先低").replace("极速", "更快"),
         };
       }
     }
@@ -2175,10 +2351,58 @@
     return { options: undefined, effortLabel: "模型默认", descriptor: desc };
   }
 
-  function resolveDesiredModelSelection(surface) {
+  // Snapshot the user's pre-plugin T3 cleanup model baseline so low-effort/specific predictions NEVER corrupt t3_default enhance!
+  let baselineT3CleanupSelection = null;
+  function captureBaselineT3Selection(envSettings) {
+    if (baselineT3CleanupSelection) return baselineT3CleanupSelection;
+    const cur = envSettings?.speechPostProcessingModelSelection || envSettings?.textGenerationModelSelection;
+    if (cur?.instanceId && cur?.model) {
+      baselineT3CleanupSelection = {
+        instanceId: cur.instanceId,
+        model: cur.model,
+        ...(Array.isArray(cur.options) && cur.options.length > 0
+          ? { options: cur.options.map((o) => ({ id: o.id, value: o.value })) }
+          : {}),
+      };
+    }
+    return baselineT3CleanupSelection;
+  }
+
+  function isModelAvailableInGroups(availableGroups, instanceId, modelSlug) {
+    return availableGroups.some(
+      (g) => g.instanceId === instanceId && g.models.some((m) => m.model === modelSlug),
+    );
+  }
+
+  function resolveDesiredModelSelection(surface, { purpose = "enhance" } = {}) {
     const bridge = getBridge();
     const envSettings = bridge?.getSettings?.();
+    const baseline = captureBaselineT3Selection(envSettings);
     const { availableGroups } = getProviderInventory();
+    const isPredict = purpose === "predict";
+    const predictMode = settings.predictModelMode || "same_low";
+    const forceLowest = isPredict && (predictMode === "same_low" || predictMode === "specific");
+
+    if (isPredict && predictMode === "specific" && settings.predictSpecificInstanceId && settings.predictSpecificModel) {
+      const inst = settings.predictSpecificInstanceId;
+      const mod = settings.predictSpecificModel;
+      if (availableGroups.length === 0 || isModelAvailableInGroups(availableGroups, inst, mod)) {
+        const effort = resolveEffortOptionsForModel(inst, mod, { forceLowest: true });
+        return {
+          selection: {
+            instanceId: inst,
+            model: mod,
+            ...(effort.options ? { options: effort.options } : {}),
+          },
+          targetModel: { instanceId: inst, model: mod },
+          descriptor: effort.descriptor,
+          blockedReason: "",
+          label: `${inst} / ${mod}（预测专用）${effort.effortLabel ? ` · ${effort.effortLabel}` : ""}`,
+        };
+      }
+      // Configured specific predict model was disabled/removed: degrade cleanly to same_low
+    }
+
     let baseSelection = null;
     let baseLabel = "";
     let blockedReason = "";
@@ -2204,14 +2428,17 @@
     }
 
     if (!baseSelection && !blockedReason) {
-      const cur = envSettings?.speechPostProcessingModelSelection || envSettings?.textGenerationModelSelection;
+      const cur = baseline || envSettings?.textGenerationModelSelection || envSettings?.speechPostProcessingModelSelection;
       if (cur?.instanceId && cur?.model) {
-        const effort = resolveEffortOptionsForModel(cur.instanceId, cur.model);
-        const needsCustomEffort = effort.options !== undefined;
+        const effort = resolveEffortOptionsForModel(cur.instanceId, cur.model, { forceLowest });
+        // Always return an explicit selection so enhance restores baseline model/effort even after a low-effort prediction mutated global settings
+        const resolvedOpts = effort.options !== undefined ? effort.options : cur.options;
         return {
-          selection: needsCustomEffort
-            ? { instanceId: cur.instanceId, model: cur.model, options: effort.options }
-            : null,
+          selection: {
+            instanceId: cur.instanceId,
+            model: cur.model,
+            ...(Array.isArray(resolvedOpts) && resolvedOpts.length > 0 ? { options: resolvedOpts } : {}),
+          },
           targetModel: { instanceId: cur.instanceId, model: cur.model },
           descriptor: effort.descriptor,
           blockedReason: "",
@@ -2243,7 +2470,7 @@
       };
     }
 
-    const effort = resolveEffortOptionsForModel(baseSelection.instanceId, baseSelection.model);
+    const effort = resolveEffortOptionsForModel(baseSelection.instanceId, baseSelection.model, { forceLowest });
     const selection = {
       instanceId: baseSelection.instanceId,
       model: baseSelection.model,
@@ -2266,23 +2493,31 @@
     return JSON.stringify(norm(a)) === JSON.stringify(norm(b));
   }
 
+  let modelApplyChain = Promise.resolve();
+
   async function ensureModelApplied(desiredSelection) {
     if (!desiredSelection) return;
     const bridge = getBridge();
     if (!bridge?.setCleanupModel || !bridge?.getSettings) return;
-    const cur = bridge.getSettings()?.speechPostProcessingModelSelection;
-    if (
-      cur &&
-      cur.instanceId === desiredSelection.instanceId &&
-      cur.model === desiredSelection.model &&
-      sameModelOptions(cur.options, desiredSelection.options)
-    ) {
-      return;
-    }
-    await bridge.setCleanupModel(desiredSelection);
+    captureBaselineT3Selection(bridge.getSettings());
+    const run = async () => {
+      const cur = bridge.getSettings()?.speechPostProcessingModelSelection;
+      if (
+        cur &&
+        cur.instanceId === desiredSelection.instanceId &&
+        cur.model === desiredSelection.model &&
+        sameModelOptions(cur.options, desiredSelection.options)
+      ) {
+        return;
+      }
+      await bridge.setCleanupModel(desiredSelection);
+    };
+    const next = modelApplyChain.then(run, run);
+    modelApplyChain = next.catch(() => {});
+    return next;
   }
 
-  async function invokeT3Model({ surface, text, instruction, signal }) {
+  async function invokeT3Model({ surface, text, instruction, signal, purpose = "enhance" }) {
     const bridge = getBridge();
     if (!bridge?.runPostProcess) {
       throw new Error(`插件桥接未就绪，请按 ${RELOAD_KEY_LABEL} 刷新窗口或重新运行 sync 命令。`);
@@ -2292,7 +2527,7 @@
       throw new Error("未检测到活跃会话环境，请先打开一个项目会话。");
     }
 
-    const { selection, blockedReason } = resolveDesiredModelSelection(surface);
+    const { selection, blockedReason } = resolveDesiredModelSelection(surface, { purpose });
     if (blockedReason) {
       throw new Error(blockedReason);
     }
@@ -2390,6 +2625,24 @@
         : []),
     ].join("");
 
+    const predictModelOptionsHtml = [
+      `<option value="__same_low__" ${(settings.predictModelMode || "same_low") === "same_low" ? "selected" : ""}>⚡ 同模型 · 自动最低强度（推荐，更快）</option>`,
+      `<option value="__same__" ${settings.predictModelMode === "same" ? "selected" : ""}>🔗 与提示词增强保持一致</option>`,
+      ...availableGroups.map((g) => {
+        const opts = g.models
+          .map((m) => {
+            const val = `${m.instanceId}::${m.model}`;
+            const selected =
+              settings.predictModelMode === "specific" &&
+              settings.predictSpecificInstanceId === m.instanceId &&
+              settings.predictSpecificModel === m.model;
+            return `<option value="${escapeHtml(val)}" ${selected ? "selected" : ""}>${escapeHtml(m.name)}（自动低强度）</option>`;
+          })
+          .join("");
+        return `<optgroup label="${escapeHtml(g.label)}">${opts}</optgroup>`;
+      }),
+    ].join("");
+
     const restrictedNoticeHtml =
       restrictedProviders.length > 0
         ? `<div class="t3ca-model-notice">
@@ -2437,6 +2690,14 @@
             </div>
             <div class="t3ca-slider-ticks" data-role="slider-ticks"></div>
           </div>
+        </div>
+
+        <div class="t3ca-field">
+          <div class="t3ca-field-head">
+            <label>自动预测速度与模型</label>
+            <span class="t3ca-field-hint">独立提速，不影响提示词增强</span>
+          </div>
+          <select class="t3ca-select" data-role="predict-model-select">${predictModelOptionsHtml}</select>
         </div>
 
         <div class="t3ca-field">
@@ -2520,6 +2781,7 @@
 
     const closeBtn = pop.querySelector('[data-role="close-pop"]');
     const modelSelect = pop.querySelector('[data-role="model-select"]');
+    const predictModelSelect = pop.querySelector('[data-role="predict-model-select"]');
     const effortLabelEl = pop.querySelector('[data-role="effort-label"]');
     const effortBadgeEl = pop.querySelector('[data-role="effort-badge"]');
     const sliderCard = pop.querySelector('[data-role="slider-card"]');
@@ -2744,6 +3006,28 @@
       onSettingsChanged({ modelChanged: true });
     });
 
+    predictModelSelect.addEventListener("change", () => {
+      const val = predictModelSelect.value;
+      if (val === "__same_low__") {
+        settings = { ...settings, predictModelMode: "same_low" };
+      } else if (val === "__same__") {
+        settings = { ...settings, predictModelMode: "same" };
+      } else {
+        const idx = val.indexOf("::");
+        settings = {
+          ...settings,
+          predictModelMode: "specific",
+          predictSpecificInstanceId: val.slice(0, idx),
+          predictSpecificModel: val.slice(idx + 2),
+        };
+      }
+      lastError = "";
+      clearAutoPredictCooldowns();
+      saveSettings(settings);
+      updateFooterStatus();
+      onSettingsChanged({ modelChanged: true });
+    });
+
     acceptKeyPills.forEach((pill) => {
       pill.addEventListener("click", () => {
         const key = pill.dataset.key;
@@ -2826,8 +3110,23 @@
   // Global top-level window capture listener so Tab / accept key ALWAYS beats T3 built-in handlers when a prediction is visible
   const mountedControllers = new Set();
 
-  function matchesAcceptKey(e, editor) {
+  function matchesAcceptKey(e, editor, { predictionMode = "continue", target = null } = {}) {
     if (e.isComposing || e.keyCode === 229) return false;
+    const focusInEditor = Boolean(editor && target && typeof editor.contains === "function" && editor.contains(target));
+    // Align with Claude Code UX: when focus is inside an empty editor with an inline next-turn ghost,
+    // plain ArrowRight is also conflict-free and accepts the suggestion (never hijack toolbar/picker buttons!).
+    if (
+      predictionMode === "next_turn" &&
+      e.key === "ArrowRight" &&
+      !e.shiftKey &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      focusInEditor &&
+      isEditorEmpty(editor)
+    ) {
+      return true;
+    }
     const mode = settings.acceptKey || "tab";
     if (mode === "tab") {
       return e.key === "Tab" && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey;
@@ -2842,39 +3141,125 @@
         !e.metaKey &&
         !e.ctrlKey &&
         !e.altKey &&
-        (!editor || isCursorAtEnd(editor))
+        (!editor || (focusInEditor && isCursorAtEnd(editor)))
       );
     }
     return false;
   }
 
-  // Module-level bounded LRU stores across thread switches and surface remounts:
-  // - nextTurnCache: restore successful predictions instantaneously without re-burning quota
-  // - dismissedTurnKeys: turns explicitly closed/dismissed by the user
+  // Persisted + in-memory bounded LRU stores across reloads, thread switches, and surface remounts:
+  // - nextTurnCache: persisted short predictions (max 30, 24h TTL) -> 0ms restore after Cmd+R reload
+  // - dismissedTurnKeys: persisted tombstones (max 120, 24h TTL) -> Esc dismiss never resurrects on reload
   // - failedTurnCooldowns: temporary failure backoff (30s) instead of permanent lock-out
+  const DISMISSED_CACHE_MAX = 120;
   const nextTurnCache = new Map();
+  const nextTurnCacheMeta = new Map(); // key -> timestamp
   const dismissedTurnKeys = new Set();
+  const dismissedTurnMeta = new Map(); // key -> timestamp
   const failedTurnCooldowns = new Map();
 
-  function rememberNextTurnCache(key, text) {
-    if (!key || !text) return;
-    if (nextTurnCache.has(key)) nextTurnCache.delete(key);
-    nextTurnCache.set(key, text);
-    if (nextTurnCache.size > 50) {
-      const oldest = nextTurnCache.keys().next().value;
-      if (oldest !== undefined) nextTurnCache.delete(oldest);
+  function loadPersistedNextTurnCache(now = Date.now()) {
+    try {
+      const raw = localStorage.getItem(CACHE_STORAGE_KEY);
+      if (!raw) return 0;
+      const items = JSON.parse(raw);
+      if (!Array.isArray(items)) return 0;
+      let loaded = 0;
+      for (const item of items) {
+        if (!item || typeof item.k !== "string" || !item.k) continue;
+        const ts = typeof item.ts === "number" ? item.ts : 0;
+        if (now - ts > NEXT_TURN_CACHE_TTL_MS) continue;
+        if (item.d === true) {
+          dismissedTurnKeys.add(item.k);
+          dismissedTurnMeta.set(item.k, ts);
+          continue;
+        }
+        if (typeof item.t !== "string" || !item.t) continue;
+        nextTurnCache.set(item.k, item.t);
+        nextTurnCacheMeta.set(item.k, ts);
+        loaded += 1;
+      }
+      while (nextTurnCache.size > NEXT_TURN_CACHE_MAX) {
+        const oldest = nextTurnCache.keys().next().value;
+        if (oldest === undefined) break;
+        nextTurnCache.delete(oldest);
+        nextTurnCacheMeta.delete(oldest);
+      }
+      while (dismissedTurnKeys.size > DISMISSED_CACHE_MAX) {
+        const oldest = dismissedTurnKeys.values().next().value;
+        if (oldest === undefined) break;
+        dismissedTurnKeys.delete(oldest);
+        dismissedTurnMeta.delete(oldest);
+      }
+      return loaded;
+    } catch {
+      return 0;
     }
   }
 
-  function rememberDismissedTurnKey(key) {
+  function persistNextTurnCache(now = Date.now()) {
+    try {
+      const predEntries = [];
+      for (const [k, t] of nextTurnCache.entries()) {
+        const ts = nextTurnCacheMeta.get(k) || now;
+        if (now - ts > NEXT_TURN_CACHE_TTL_MS) continue;
+        predEntries.push({ k, t, ts });
+      }
+      const dismissEntries = [];
+      for (const k of dismissedTurnKeys.values()) {
+        const ts = dismissedTurnMeta.get(k) || now;
+        if (now - ts > NEXT_TURN_CACHE_TTL_MS) continue;
+        dismissEntries.push({ k, d: true, ts });
+      }
+      const combined = [
+        ...predEntries.slice(-NEXT_TURN_CACHE_MAX),
+        ...dismissEntries.slice(-DISMISSED_CACHE_MAX),
+      ];
+      localStorage.setItem(CACHE_STORAGE_KEY, JSON.stringify(combined));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+
+  loadPersistedNextTurnCache();
+
+  function rememberNextTurnCache(key, text, now = Date.now()) {
+    if (!key || !text) return;
+    if (nextTurnCache.has(key)) nextTurnCache.delete(key);
+    nextTurnCache.set(key, text);
+    nextTurnCacheMeta.set(key, now);
+    dismissedTurnKeys.delete(key);
+    dismissedTurnMeta.delete(key);
+    while (nextTurnCache.size > NEXT_TURN_CACHE_MAX) {
+      const oldest = nextTurnCache.keys().next().value;
+      if (oldest === undefined) break;
+      nextTurnCache.delete(oldest);
+      nextTurnCacheMeta.delete(oldest);
+    }
+    persistNextTurnCache(now);
+  }
+
+  function rememberDismissedTurnKey(key, now = Date.now()) {
     if (!key) return;
     if (dismissedTurnKeys.has(key)) dismissedTurnKeys.delete(key);
     dismissedTurnKeys.add(key);
+    dismissedTurnMeta.set(key, now);
     nextTurnCache.delete(key);
-    if (dismissedTurnKeys.size > 200) {
+    nextTurnCacheMeta.delete(key);
+    while (dismissedTurnKeys.size > DISMISSED_CACHE_MAX) {
       const oldest = dismissedTurnKeys.values().next().value;
-      if (oldest !== undefined) dismissedTurnKeys.delete(oldest);
+      if (oldest === undefined) break;
+      dismissedTurnKeys.delete(oldest);
+      dismissedTurnMeta.delete(oldest);
     }
+    persistNextTurnCache(now);
+  }
+
+  function clearDismissedTurnKey(key) {
+    if (!key) return;
+    const had = dismissedTurnKeys.delete(key);
+    dismissedTurnMeta.delete(key);
+    if (had) persistNextTurnCache();
   }
 
   function markAutoPredictFailed(key, now = Date.now()) {
@@ -2947,10 +3332,12 @@
       }
 
       if (!ctrl.hasPrediction()) return;
+      // Never intercept Tab/ArrowRight/Esc while settings popover or any modal dialog is open
+      if (hasOpenModalOrPopover()) return;
 
       if (insideSurface) {
         const editor = ctrl.getEditor();
-        if (matchesAcceptKey(e, editor)) {
+        if (matchesAcceptKey(e, editor, { predictionMode: ctrl.getPredictionMode?.(), target })) {
           e.preventDefault();
           e.stopPropagation();
           e.stopImmediatePropagation();
@@ -2973,9 +3360,9 @@
         acceptKey: settings.acceptKey || "tab",
         targetTag: el?.tagName || "BODY",
         targetEditable: Boolean(el?.isContentEditable || el?.closest?.("input, textarea, select, button, [contenteditable='true']")),
-        hasDialogOpen: hasOpenModalOrPopover(),
+        hasDialogOpen: false,
       });
-      if (allowedOutside && matchesAcceptKey(e, null)) {
+      if (allowedOutside && matchesAcceptKey(e, null, { predictionMode: ctrl.getPredictionMode?.(), target })) {
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
@@ -3103,8 +3490,12 @@
     let lastOriginalSnapshot = null;
     let lastKnownHref = location.href;
     let lastSurfaceError = "";
+    const inSidePane = Boolean(surface.closest?.("[data-side-chat-pane]"));
     let wasGenerating = isThreadGenerating(surface);
     let wasGeneratingHref = wasGenerating ? location.href : "";
+    let wasRunActive = false;
+    let lastObservedRunKey = "";
+    let domAlignRetries = 0;
     let lastThreadSwitchAt = 0;
     let pendingTurnEnd = false;
     let submittedBaselineTurnKey = null;
@@ -3114,6 +3505,28 @@
     const editorObservers = new Map();
     const editorScrollListeners = new WeakSet();
     let timelineObserver = null;
+    let unsubscribeThreadState = null;
+
+    function isSurfaceRunningNow() {
+      const state = resolveThreadStateForSurface(surface, location.href);
+      if (state) {
+        return isThreadStateRunning(state) || isThreadGenerating(surface);
+      }
+      return isThreadGenerating(surface);
+    }
+
+    function hasFreshCompletedRunForSurface() {
+      const state = resolveThreadStateForSurface(surface, location.href);
+      if (!state?.latestRun) return false;
+      if (isThreadStateRunning(state)) return false;
+      return isFreshCompletedRun(state.latestRun);
+    }
+
+    function isDomReadyForCurrentRun() {
+      const state = resolveThreadStateForSurface(surface, location.href);
+      if (!state?.latestRun) return true;
+      return isAssistantDomAlignedWithRun(surface, state.latestRun);
+    }
 
     function restoreSuppressedPlaceholders() {
       const suppressed = surface.querySelectorAll('[data-t3ca-suppressed="true"]');
@@ -3263,7 +3676,7 @@
       if (meta.modelChanged && lastAutoFailedTurnKey) {
         const curTurnKey = getLatestAssistantTurnKey(surface, location.href);
         if (curTurnKey && curTurnKey === lastAutoFailedTurnKey) {
-          dismissedTurnKeys.delete(curTurnKey);
+          clearDismissedTurnKey(curTurnKey);
           lastAutoFailedTurnKey = "";
           pendingTurnEnd = true;
           scheduleAutoNextTurnPredict(300);
@@ -3299,7 +3712,9 @@
 
     function restoreCachedNextTurnIfAvailable() {
       if (!settings.autoPredictNextTurn || !surface.isConnected) return false;
-      if (isThreadGenerating(surface) || enhanceAbort || predictAbort) return false;
+      if (isSurfaceRunningNow() || enhanceAbort || predictAbort) return false;
+      // Never resurrect a previous turn's cached ghost while the latest completed run's DOM message is still mounting
+      if (!isDomReadyForCurrentRun()) return false;
       if (hasNativePromptSuggestion(surface)) {
         if (currentPrediction && currentPredictionMode === "next_turn") clearPrediction();
         return false;
@@ -3321,7 +3736,8 @@
 
     function syncComposerEmptyState() {
       const curEditor = getEditor(surface);
-      if (location.href !== lastKnownHref) {
+      // Side chat pane does not navigate with main location.href — never abort side pane work on main thread switch
+      if (!inSidePane && location.href !== lastKnownHref) {
         lastKnownHref = location.href;
         lastThreadSwitchAt = Date.now();
         clearTimeout(autoNextTurnTimer);
@@ -3330,6 +3746,9 @@
         cancelActiveEnhance();
         wasGenerating = false;
         wasGeneratingHref = "";
+        wasRunActive = false;
+        lastObservedRunKey = "";
+        domAlignRetries = 0;
         pendingTurnEnd = false;
         submittedBaselineTurnKey = null;
         submittedHref = "";
@@ -3339,7 +3758,8 @@
         clearPrediction();
         hideErrorCard();
         lastNextTurnSuggestion = "";
-        restoreCachedNextTurnIfAvailable();
+        // Wait 120ms so React swaps the new thread's timeline DOM before reading turnKey / cache
+        scheduleAutoNextTurnPredict(120);
         return;
       }
       if (!curEditor || isEditorEmpty(curEditor)) {
@@ -3480,6 +3900,7 @@
           text: draftBounded,
           instruction,
           signal: ctrl.signal,
+          purpose: "enhance",
         });
         if (ctrl.signal.aborted) return;
         const enhanced = parseEnhancedPrompt(rawOut, draftBounded);
@@ -3536,7 +3957,7 @@
       const isNextTurn = isEditorEmpty(curEditor);
       if (isNextTurn && !manual && !allowAutoNextTurn) return;
       if (isNextTurn && allowAutoNextTurn && !manual) {
-        if (isThreadGenerating(surface) || hasNativePromptSuggestion(surface)) return;
+        if (isSurfaceRunningNow() || hasNativePromptSuggestion(surface)) return;
       }
       if (!isNextTurn && trimmed.length < (manual ? 2 : 6)) {
         if (manual) showToast("请先输入至少几个字，或清空输入框预测下一句");
@@ -3563,7 +3984,7 @@
       if (manual) {
         hideErrorCard();
         if (effectiveTurnKey) {
-          dismissedTurnKeys.delete(effectiveTurnKey);
+          clearDismissedTurnKey(effectiveTurnKey);
           failedTurnCooldowns.delete(effectiveTurnKey);
         }
       }
@@ -3598,6 +4019,7 @@
           text: isNextTurn ? "（预测用户下一条追问）" : raw,
           instruction,
           signal: ctrl.signal,
+          purpose: "predict",
         });
         clearTimeout(predictLoadingGraceTimer);
         if (ctrl.signal.aborted) return;
@@ -3607,7 +4029,7 @@
         if (isNextTurn) {
           if (!isEditorEmpty(latestEditor)) return;
           if (!manual) {
-            if (!settings.autoPredictNextTurn || isThreadGenerating(surface) || hasNativePromptSuggestion(surface)) {
+            if (!settings.autoPredictNextTurn || isSurfaceRunningNow() || hasNativePromptSuggestion(surface)) {
               return;
             }
             if (effectiveTurnKey && getLatestAssistantTurnKey(surface, location.href) !== effectiveTurnKey) {
@@ -3634,7 +4056,8 @@
             pendingTurnEnd = false;
           }
         } else if (isNextTurn && !manual && effectiveTurnKey) {
-          markAutoPredictFailed(effectiveTurnKey);
+          // Model intentionally declined (no clear follow-up): persist dismissal tombstone so 5m freshness never re-burns quota
+          rememberDismissedTurnKey(effectiveTurnKey);
           pendingTurnEnd = false;
         } else if (manual) {
           showToast(isNextTurn ? "暂无合适的下一句预测" : "当前内容较完整，暂无续写建议");
@@ -3676,6 +4099,18 @@
         if (currentPrediction && currentPredictionMode === "next_turn") clearPrediction();
         return;
       }
+      const freshEligible = pendingTurnEnd || hasFreshCompletedRunForSurface();
+      // If authoritative latestRun has completed but the new assistant message DOM hasn't rendered yet,
+      // wait briefly instead of restoring stale previous-turn cache or predicting on an old message!
+      if (!isDomReadyForCurrentRun()) {
+        if (freshEligible && domAlignRetries < 5) {
+          domAlignRetries += 1;
+          scheduleAutoNextTurnPredict(250);
+        }
+        return;
+      }
+      domAlignRetries = 0;
+
       if (restoreCachedNextTurnIfAvailable()) {
         pendingTurnEnd = false;
         return;
@@ -3687,11 +4122,11 @@
       const ok = shouldAutoPredictNextTurn({
         enabled: settings.autoPredictNextTurn,
         visibilityState: document.visibilityState,
-        isGenerating: isThreadGenerating(surface),
+        isGenerating: isSurfaceRunningNow(),
         isBusy: Boolean(enhanceAbort || predictAbort),
         hasNativeSuggestion: hasNativePromptSuggestion(surface),
         requireFreshTurnEnd: true,
-        hasFreshTurnEnd: pendingTurnEnd,
+        hasFreshTurnEnd: freshEligible,
         editor: curEditor,
         turnKey,
         dismissedKeys: dismissedTurnKeys,
@@ -3702,7 +4137,7 @@
       void runPredict(false, { allowAutoNextTurn: true, turnKey });
     }
 
-    function scheduleAutoNextTurnPredict(delayMs = 700) {
+    function scheduleAutoNextTurnPredict(delayMs = 450) {
       clearTimeout(autoNextTurnTimer);
       if (!settings.autoPredictNextTurn || !surface.isConnected) return;
       autoNextTurnTimer = setTimeout(() => {
@@ -3710,10 +4145,68 @@
       }, delayMs);
     }
 
+    function handleThreadStateUpdate(changedSnap = null) {
+      if (!surface.isConnected) {
+        cleanupMount();
+        return;
+      }
+      if (!inSidePane && location.href !== lastKnownHref) {
+        syncComposerEmptyState();
+      }
+      const state = resolveThreadStateForSurface(surface, location.href);
+      if (!state) return;
+      if (changedSnap && changedSnap.threadId && changedSnap.threadId !== state.threadId) return;
+
+      const runKey = `${state.threadId}::${state.latestRun?.runId || ""}`;
+      const running = isThreadStateRunning(state);
+      if (running) {
+        wasRunActive = true;
+        lastObservedRunKey = runKey;
+        domAlignRetries = 0;
+        pendingTurnEnd = false;
+        clearTimeout(autoNextTurnTimer);
+        cancelActivePredict();
+        if (currentPredictionMode === "next_turn" && currentPrediction) {
+          clearPrediction();
+        }
+        return;
+      }
+
+      // Authoritative running -> completed edge on this thread: fire swiftly (250ms for DOM settle)
+      if (wasRunActive && (!lastObservedRunKey || lastObservedRunKey === runKey || state.latestRun?.completedAt)) {
+        wasRunActive = false;
+        lastObservedRunKey = runKey;
+        domAlignRetries = 0;
+        const st = String(state.latestRun?.status || "").toLowerCase();
+        if (!NON_COMPLETED_TERMINAL_STATUSES.has(st)) {
+          pendingTurnEnd = true;
+          submittedBaselineTurnKey = null;
+          submittedHref = "";
+          scheduleAutoNextTurnPredict(250);
+          return;
+        }
+      }
+
+      wasRunActive = false;
+      lastObservedRunKey = runKey;
+
+      // Reload / return to a recently finished (<5m) conversation: restore cache or backfill once
+      if (!restoreCachedNextTurnIfAvailable() && isFreshCompletedRun(state.latestRun)) {
+        domAlignRetries = 0;
+        scheduleAutoNextTurnPredict(350);
+      }
+    }
+
+    threadStateListeners.add(handleThreadStateUpdate);
+    unsubscribeThreadState = () => {
+      threadStateListeners.delete(handleThreadStateUpdate);
+    };
+
     const controllerRecord = {
       surface,
       getEditor: () => getEditor(surface),
       hasPrediction: () => Boolean(currentPrediction),
+      getPredictionMode: () => currentPredictionMode,
       acceptPrediction,
       clearPrediction,
       dismissPrediction,
@@ -3726,6 +4219,10 @@
       clearTimeout(autoNextTurnTimer);
       clearTimeout(predictDebounceTimer);
       clearTimeout(predictLoadingGraceTimer);
+      if (unsubscribeThreadState) {
+        unsubscribeThreadState();
+        unsubscribeThreadState = null;
+      }
       if (predictAbort) {
         predictAbort.abort();
         predictAbort = null;
@@ -3856,7 +4353,7 @@
           cleanupMount();
           return;
         }
-        if (location.href !== lastKnownHref) {
+        if (!inSidePane && location.href !== lastKnownHref) {
           syncComposerEmptyState();
           return;
         }
@@ -3930,6 +4427,13 @@
           }
         }
 
+        // If a pending turn-end or fresh completed run was waiting for the latest assistant DOM to mount, trigger as soon as DOM aligns
+        if ((pendingTurnEnd || hasFreshCompletedRunForSurface()) && isDomReadyForCurrentRun()) {
+          domAlignRetries = 0;
+          scheduleAutoNextTurnPredict(120);
+          return;
+        }
+
         // Otherwise only restore cached prediction for returning to a previously predicted turn (no quota burn)
         restoreCachedNextTurnIfAvailable();
       });
@@ -3954,15 +4458,17 @@
           return;
         }
         if (document.visibilityState === "visible") {
-          if (pendingTurnEnd) {
-            scheduleAutoNextTurnPredict(450);
+          if (pendingTurnEnd || hasFreshCompletedRunForSurface()) {
+            scheduleAutoNextTurnPredict(350);
           } else {
             restoreCachedNextTurnIfAvailable();
           }
         }
       };
       document.addEventListener("visibilitychange", onVisibilityChange, { signal: mountAbort.signal });
-      restoreCachedNextTurnIfAvailable();
+      if (!restoreCachedNextTurnIfAvailable()) {
+        handleThreadStateUpdate();
+      }
     }
 
     const attachEditorObserver = (ed) => {
@@ -4088,6 +4594,18 @@
       shouldApplyEnhanceResult,
       isThreadGenerating,
       hasNativePromptSuggestion,
+      extractThreadIdFromHref,
+      isThreadStateRunning,
+      isFreshCompletedRun,
+      isAssistantDomAlignedWithRun,
+      pickLowestEffortOption,
+      resolveDesiredModelSelection,
+      matchesAcceptKey,
+      loadPersistedNextTurnCache,
+      persistNextTurnCache,
+      rememberNextTurnCache,
+      rememberDismissedTurnKey,
+      clearDismissedTurnKey,
       getLatestAssistantTurnKey,
       shouldAutoPredictNextTurn,
       canAcceptPredictionOutsideSurface,

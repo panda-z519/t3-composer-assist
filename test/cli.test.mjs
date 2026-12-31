@@ -11,6 +11,7 @@ import {
   getDefaultAppCandidates,
   resolveAsarFromCandidate,
   updateDesktopSettings,
+  patchChatViewThreadState,
   safeReadJson,
   getPluginVersion,
 } from "../bin/cli.mjs";
@@ -134,6 +135,39 @@ test("CLI --version matches package.json and safeReadJson tolerates corrupted fi
     fs.writeFileSync(broken, "{not valid json", "utf8");
     assert.equal(safeReadJson(broken), null);
     assert.equal(safeReadJson(path.join(root, "missing.json")), null);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("patchChatViewThreadState injects read-only reportThreadState hook and degrades gracefully when absent", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "t3ca-test-chatview-"));
+  try {
+    // 1. Missing match returns null without throwing
+    fs.writeFileSync(path.join(root, "ChatView-empty.js"), "export function noop(){}\n", "utf8");
+    assert.equal(patchChatViewThreadState(root), null);
+
+    // 2. Real T3 ChatView LD fingerprint matches, injects valid ESM, and marks hasThreadStateHook
+    const sample =
+      "function LD(e,t,n){let r=$.c(17),i=bw().get(e)?.settings.promptSuggestionsEnabled===!0,a;return{suggestion:null}}\nexport{LD};\n";
+    const filePath = path.join(root, "ChatView-Demo123.js");
+    fs.writeFileSync(filePath, sample, "utf8");
+
+    const hit = patchChatViewThreadState(root);
+    assert.ok(hit);
+    assert.equal(hit.file, "ChatView-Demo123.js");
+    assert.equal(hit.fnName, "LD");
+    assert.equal(hit.envVar, "e");
+    assert.equal(hit.threadVar, "t");
+
+    const patched = fs.readFileSync(filePath, "utf8");
+    assert.ok(patched.includes("reportThreadState?.(e,t)"));
+    assert.ok(patched.includes("hasThreadStateHook:!0"));
+
+    // Verify patched ESM file passes real Node syntax check
+    const checkMjs = path.join(root, "ChatView-Demo123.mjs");
+    fs.copyFileSync(filePath, checkMjs);
+    execFileSync(process.execPath, ["--check", checkMjs], { stdio: "pipe" });
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

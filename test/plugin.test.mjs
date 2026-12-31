@@ -55,6 +55,8 @@ function loadPluginInternals(platform = "MacIntel") {
     __T3CA_EXPORT_INTERNALS__: true,
     setTimeout,
     clearTimeout,
+    queueMicrotask,
+    URL,
     performance: { now: () => 0 },
   };
   sandbox.window = sandbox;
@@ -1444,4 +1446,189 @@ test("[Review-Fix] hasNativePromptSuggestion ignores footer/plugin kbd elements 
   const pluginSrc = fs.readFileSync(PLUGIN_PATH, "utf8");
   assert.ok(!pluginSrc.includes("t3ca-ghost-bar"), "external popup ghost bar must be completely removed");
   assert.ok(pluginSrc.includes("t3ca-inline-ghost"), "inline native-style ghost overlay must be present");
+});
+
+test("[Upgrade] authoritative latestRun helpers, 5-minute freshness gate, lowest-effort picker, and persisted LRU cache", () => {
+  const internals = loadPluginInternals();
+
+  // 1. Thread ID extraction from T3 URLs
+  assert.equal(
+    internals.extractThreadIdFromHref("http://localhost:5173/threads/env-1/thread-abc-123?tab=chat"),
+    "thread-abc-123",
+  );
+  assert.equal(internals.extractThreadIdFromHref("http://localhost:5173/settings"), "");
+
+  // 2. Running detection from authoritative thread state
+  assert.equal(internals.isThreadStateRunning({ activeRunId: "run-1", latestRun: null }), true);
+  assert.equal(
+    internals.isThreadStateRunning({ activeRunId: null, latestRun: { status: "running", completedAt: null } }),
+    true,
+  );
+  assert.equal(
+    internals.isThreadStateRunning({
+      activeRunId: null,
+      latestRun: { status: "completed", completedAt: "2026-12-30T10:00:00.000Z" },
+    }),
+    false,
+  );
+
+  // 3. Fresh completed run window (<= 5 min allowed; > 5 min or interrupted/failed blocked)
+  const now = Date.parse("2026-12-30T10:05:00.000Z");
+  assert.equal(
+    internals.isFreshCompletedRun({ status: "completed", completedAt: "2026-12-30T10:03:00.000Z" }, now),
+    true,
+  );
+  assert.equal(
+    internals.isFreshCompletedRun({ status: "completed", completedAt: "2026-12-30T09:50:00.000Z" }, now),
+    false,
+    "historical run older than 5 minutes must not auto-backfill",
+  );
+  assert.equal(
+    internals.isFreshCompletedRun({ status: "interrupted", completedAt: "2026-12-30T10:04:50.000Z" }, now),
+    false,
+    "interrupted run must not auto-backfill",
+  );
+  assert.equal(
+    internals.isFreshCompletedRun({ status: "failed", completedAt: "2026-12-30T10:04:50.000Z" }, now),
+    false,
+    "failed run must not auto-backfill",
+  );
+
+  // 4. Lowest-effort option picker for fast background prediction
+  const selectLow = internals.pickLowestEffortOption({
+    type: "select",
+    optionId: "thought_level",
+    choices: [
+      { value: "high", label: "High" },
+      { value: "medium", label: "Medium" },
+      { value: "low", label: "Low" },
+    ],
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(selectLow.options)), [{ id: "thought_level", value: "low" }]);
+
+  const boolLow = internals.pickLowestEffortOption({
+    type: "boolean",
+    optionId: "thinking",
+    choices: [
+      { value: "false", label: "关思考" },
+      { value: "true", label: "开思考" },
+    ],
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify(boolLow.options)), [{ id: "thinking", value: false }]);
+
+  // 5. Persisted next-turn cache round-trip & TTL expiry
+  internals.rememberNextTurnCache("thread:t1::id:m1", "帮我提交并推送", now);
+  internals.persistNextTurnCache(now);
+  assert.equal(internals.loadPersistedNextTurnCache(now + 60_000), 1);
+  assert.equal(
+    internals.loadPersistedNextTurnCache(now + 25 * 60 * 60 * 1000),
+    0,
+    "entries older than 24h TTL must be dropped on load",
+  );
+});
+
+test("[Upgrade-ReviewFix] DOM alignment gate, persisted dismiss tombstones, port-independent keys, and editor-scoped ArrowRight", () => {
+  const internals = loadPluginInternals();
+  const now = Date.parse("2026-12-30T11:00:00.000Z");
+
+  // 1. latestRun completed with m2 before DOM renders m2 -> must NOT align on stale m1!
+  function makeSurfaceWithMsg(msgId, { sidePane = false } = {}) {
+    const scope = {
+      querySelectorAll(sel) {
+        if (sel !== "[data-message-role]") return [];
+        return [
+          {
+            getAttribute(a) {
+              if (a === "data-message-role") return "assistant";
+              if (a === "data-message-id") return msgId;
+              return null;
+            },
+            querySelector() {
+              return null;
+            },
+            innerText: "已完成的回复内容",
+            textContent: "已完成的回复内容",
+          },
+        ];
+      },
+    };
+    return {
+      closest(sel) {
+        if (sidePane && sel === "[data-side-chat-pane]") return scope;
+        if (!sidePane && sel === "[data-chat-column]") return scope;
+        return null;
+      },
+    };
+  }
+
+  const staleDomSurface = makeSurfaceWithMsg("m1");
+  const alignedDomSurface = makeSurfaceWithMsg("m2");
+  assert.equal(
+    internals.isAssistantDomAlignedWithRun(staleDomSurface, { assistantMessageId: "m2" }),
+    false,
+    "stale DOM m1 must not align with newer latestRun m2",
+  );
+  assert.equal(
+    internals.isAssistantDomAlignedWithRun(alignedDomSurface, { assistantMessageId: "m2" }),
+    true,
+  );
+
+  // 2. Port/query-independent thread turnKey & side-pane isolation
+  const keyPortA = internals.getLatestAssistantTurnKey(
+    alignedDomSurface,
+    "http://127.0.0.1:41001/threads/env1/th-99?foo=1",
+  );
+  const keyPortB = internals.getLatestAssistantTurnKey(
+    alignedDomSurface,
+    "http://127.0.0.1:52002/threads/env1/th-99?bar=2",
+  );
+  assert.equal(keyPortA, "thread:th-99::id:m2");
+  assert.equal(keyPortA, keyPortB, "main turnKey must survive local port/query changes across restarts");
+
+  const sideSurface = makeSurfaceWithMsg("m2", { sidePane: true });
+  assert.equal(
+    internals.getLatestAssistantTurnKey(sideSurface, "http://127.0.0.1:41001/threads/env1/th-99"),
+    "side::id:m2",
+    "side-pane turnKey must be isolated from main thread location.href",
+  );
+
+  // 3. Dismiss tombstones survive reload via localStorage (prevents 5m freshness resurrection)
+  internals.rememberNextTurnCache("thread:th-99::id:m2", "继续跑单测", now);
+  internals.rememberDismissedTurnKey("thread:th-99::id:m2", now + 1000);
+  // Simulate fresh reload by reading persisted storage back in the same sandbox
+  const loadedPredCount = internals.loadPersistedNextTurnCache(now + 5000);
+  assert.equal(loadedPredCount, 0, "dismissed prediction must be removed from persisted cache");
+  const emptyEditor = makeMockTiptapEditor([makeMockParagraph([])]).domEl;
+  const fakeEditorChild = { nodeType: 3 };
+  emptyEditor.contains = (node) => node === emptyEditor || node === fakeEditorChild;
+  const toolbarButton = { tagName: "BUTTON" };
+
+  // 4. Empty-composer ArrowRight accepts ONLY when focus is inside editor, never on toolbar/picker buttons
+  assert.equal(
+    internals.matchesAcceptKey(
+      { key: "ArrowRight", shiftKey: false, metaKey: false, ctrlKey: false, altKey: false, isComposing: false },
+      emptyEditor,
+      { predictionMode: "next_turn", target: fakeEditorChild },
+    ),
+    true,
+  );
+  assert.equal(
+    internals.matchesAcceptKey(
+      { key: "ArrowRight", shiftKey: false, metaKey: false, ctrlKey: false, altKey: false, isComposing: false },
+      emptyEditor,
+      { predictionMode: "next_turn", target: toolbarButton },
+    ),
+    false,
+    "ArrowRight on model picker / toolbar button inside surface must never accept ghost text",
+  );
+
+  // 5. Stopped / timeout terminal runs must not trigger 5m freshness backfill
+  assert.equal(
+    internals.isFreshCompletedRun({ status: "stopped", completedAt: "2026-12-30T10:59:30.000Z" }, now),
+    false,
+  );
+  assert.equal(
+    internals.isFreshCompletedRun({ status: "timeout", completedAt: "2026-12-30T10:59:30.000Z" }, now),
+    false,
+  );
 });
