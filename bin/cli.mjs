@@ -268,7 +268,7 @@ function patchIndexHtml(frontendDir, pluginJsSrc, buildMeta) {
 function patchAttachmentImage(assetsDir) {
   const kkRe =
     /([A-Za-z0-9_$]+)=\(([A-Za-z0-9_$]+),([A-Za-z0-9_$]+),([A-Za-z0-9_$]+),([A-Za-z0-9_$]+),([A-Za-z0-9_$]+)\)=>[A-Za-z0-9_$]+\(\{group:`voice`,prepared:\2,method:`POST`,path:[A-Za-z0-9_$]+=>[A-Za-z0-9_$]+\.postProcess\(\)/;
-  const pqRe =
+  const legacyPqRe =
     /function ([A-Za-z0-9_$]+)\(([A-Za-z0-9_$]+),([A-Za-z0-9_$]+)\)\{return [A-Za-z0-9_$]+\([A-Za-z0-9_$]+\(\2\),\3\)\}(?=var [A-Za-z0-9_$]+=[A-Za-z0-9_$]+\([A-Za-z0-9_$]+\);function [A-Za-z0-9_$]+\([A-Za-z0-9_$]+\)\{return [A-Za-z0-9_$]+\()/;
 
   const found = findAssetWithFingerprint(
@@ -277,9 +277,18 @@ function patchAttachmentImage(assetsDir) {
     (code) => {
       if (!code.includes(".postProcess()")) return null;
       const kkMatch = code.match(kkRe);
-      const pqMatch = code.match(pqRe);
-      if (!kkMatch || !pqMatch) return null;
-      return { kkName: kkMatch[1], pqName: pqMatch[1] };
+      if (!kkMatch) return null;
+      const kkName = kkMatch[1];
+      // Primary: locate runner directly at its callsite `<runner>(<kkName>(<x>.cleanupPrepared,`
+      const escapedKk = kkName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const callsiteRe = new RegExp(`([A-Za-z0-9_$]+)\\(${escapedKk}\\([A-Za-z0-9_$]+\\.cleanupPrepared,`);
+      const callsiteMatch = code.match(callsiteRe);
+      if (callsiteMatch) {
+        return { kkName, pqName: callsiteMatch[1] };
+      }
+      const pqMatch = code.match(legacyPqRe);
+      if (!pqMatch) return null;
+      return { kkName, pqName: pqMatch[1] };
     },
     "postProcess 请求构造器",
   );
@@ -298,7 +307,7 @@ function patchAttachmentImage(assetsDir) {
   return { file: found.fileName, kkName, pqName };
 }
 
-function patchComposerSpeechButton(assetsDir) {
+export function patchComposerSpeechButton(assetsDir) {
   const re =
     /([A-Za-z0-9_$]+)=\{input:([A-Za-z0-9_$]+),cleanupPrepared:([A-Za-z0-9_$]+),session:/;
 
@@ -318,15 +327,15 @@ function patchComposerSpeechButton(assetsDir) {
   const preparedVar = match[3];
   const replacement = match[0].replace(
     `cleanupPrepared:${preparedVar},`,
-    `cleanupPrepared:((globalThis.__T3CA_BRIDGE__=globalThis.__T3CA_BRIDGE__||{})._envTarget={environmentId:${inputVar}?.environmentId??null,prepared:${preparedVar}},${preparedVar}),`,
+    `cleanupPrepared:((()=>{const __b=globalThis.__T3CA_BRIDGE__=globalThis.__T3CA_BRIDGE__||{};const __id=${inputVar}?.environmentId??null;const __m=__b._envTargetsById||(__b._envTargetsById=new Map());if(__id)__m.set(__id,${preparedVar});if(__id&&${preparedVar}){__b._envTarget={environmentId:__id,prepared:${preparedVar}}}else if(__id&&__b._envTarget?.environmentId===__id){__b._envTarget=null}return ${preparedVar}})()),`,
   );
 
-  const code = found.code.replace(re, replacement);
+  const code = found.code.replace(re, () => replacement);
   fs.writeFileSync(found.filePath, code, "utf8");
   return { file: found.fileName, inputVar, preparedVar };
 }
 
-function patchOwnerWindow(assetsDir) {
+export function patchOwnerWindow(assetsDir) {
   const settingsFnRe =
     /function ([A-Za-z0-9_$]+)\(e\)\{return [A-Za-z0-9_$]+\(([A-Za-z0-9_$]+)\.get\(([A-Za-z0-9_$]+)\.settingsValueAtom\(e\)\)\?\?[A-Za-z0-9_$]+,[A-Za-z0-9_$]+\(\)\)\}/;
   const providersFnRe =
@@ -337,6 +346,7 @@ function patchOwnerWindow(assetsDir) {
     /function ([A-Za-z0-9_$]+)\(e\)\{return [A-Za-z0-9_$]+\(([A-Za-z0-9_$]+)\.get\(([A-Za-z0-9_$]+)\.preparedConnectionValueAtom\(e\)\)\)\}/;
   const modelOptsFnRe =
     /function ([A-Za-z0-9_$]+)\(e,t,n,r,i,a,o,s=[A-Za-z0-9_$]+\)\{let [A-Za-z0-9_$]+=[A-Za-z0-9_$]+\(t,n,e,o\),/;
+  const localEnvAtomRe = /localEnvironmentIdAtom:([A-Za-z0-9_$]+)/;
 
   const found = findAssetWithFingerprint(
     assetsDir,
@@ -349,6 +359,7 @@ function patchOwnerWindow(assetsDir) {
       if (!settingsMatch || !providersMatch || !runMutMatch) return null;
       const preparedMatch = code.match(preparedFnRe);
       const modelOptsMatch = code.match(modelOptsFnRe);
+      const localEnvMatch = code.match(localEnvAtomRe);
       return {
         registryVar: settingsMatch[2],
         envDataVar: settingsMatch[3],
@@ -356,32 +367,80 @@ function patchOwnerWindow(assetsDir) {
         runMutVar: runMutMatch[1],
         preparedFnVar: preparedMatch ? preparedMatch[1] : null,
         modelOptsFnVar: modelOptsMatch ? modelOptsMatch[1] : null,
+        localEnvAtomVar: localEnvMatch ? localEnvMatch[1] : null,
       };
     },
     "ownerWindow 状态与设置桥接",
   );
 
   let code = found.code;
-  const { registryVar, envDataVar, providersStoreVar, runMutVar, preparedFnVar, modelOptsFnVar } = found.hit;
+  const { registryVar, envDataVar, providersStoreVar, runMutVar, preparedFnVar, modelOptsFnVar, localEnvAtomVar } =
+    found.hit;
   const exportIdx = code.lastIndexOf("\nexport{");
   const fallbackExportIdx = exportIdx !== -1 ? exportIdx : code.lastIndexOf("export{");
   if (fallbackExportIdx === -1) {
     throw new Error(`${found.fileName} 未找到 export 语句`);
   }
 
-  const fallbackTargetExpr = preparedFnVar
-    ? `const map=${registryVar}.get(${providersStoreVar}.providersByEnvironmentAtom);if(map){for(const id of map.keys()){const p=${preparedFnVar}(id);if(p)return{environmentId:id,prepared:p}}}return null`
-    : `return null`;
+  const getPreparedExpr = preparedFnVar
+    ? `(envId)=>{if(!envId)return null;try{const p=${preparedFnVar}(envId);if(p)return p}catch{}return globalThis.__T3CA_BRIDGE__?._envTargetsById?.get(envId)??null}`
+    : `(envId)=>{if(!envId)return null;return globalThis.__T3CA_BRIDGE__?._envTargetsById?.get(envId)??null}`;
+
+  const getLocalEnvIdExpr = localEnvAtomVar
+    ? `()=>{try{const lid=${registryVar}.get(${localEnvAtomVar});if(typeof lid==="string"&&lid)return lid}catch{}try{const pm=${providersStoreVar}.presentationsAtom?${registryVar}.get(${providersStoreVar}.presentationsAtom):null;if(pm){for(const[id,p]of pm.entries()){if(p?.entry?.target?._tag==="PrimaryConnectionTarget"||p?.entry?.target?.kind==="local"||p?.entry?.kind==="local")return id}}}catch{}return null}`
+    : `()=>{try{const pm=${providersStoreVar}.presentationsAtom?${registryVar}.get(${providersStoreVar}.presentationsAtom):null;if(pm){for(const[id,p]of pm.entries()){if(p?.entry?.target?._tag==="PrimaryConnectionTarget"||p?.entry?.target?.kind==="local"||p?.entry?.kind==="local")return id}}}catch{}return null}`;
 
   const describeOptsExpr = modelOptsFnVar
     ? `(provider,models,model,modelOptions)=>{try{return ${modelOptsFnVar}(provider,models,model,"none",modelOptions??[],!1)}catch{return null}}`
     : `()=>null`;
 
-  const snippet = `;globalThis.__T3CA_BRIDGE__=Object.assign(globalThis.__T3CA_BRIDGE__||{},{describeModelOptions:${describeOptsExpr},getEnvTarget:()=>{const cur=globalThis.__T3CA_BRIDGE__?._envTarget;if(cur?.environmentId&&cur?.prepared)return cur;${fallbackTargetExpr}},getProviders:(envId)=>{const id=envId??globalThis.__T3CA_BRIDGE__?.getEnvTarget?.()?.environmentId;const map=${registryVar}.get(${providersStoreVar}.providersByEnvironmentAtom);if(id&&map?.get(id))return map.get(id);for(const v of map?.values?.()??[])if(Array.isArray(v)&&v.length)return v;return[]},getSettings:(envId)=>{const id=envId??globalThis.__T3CA_BRIDGE__?.getEnvTarget?.()?.environmentId;if(!id)return null;return ${registryVar}.get(${envDataVar}.settingsValueAtom(id))??null},setCleanupModel:async(selection,envId)=>{const id=envId??globalThis.__T3CA_BRIDGE__?.getEnvTarget?.()?.environmentId;if(!id)throw new Error("未找到当前环境 ID");const res=await ${runMutVar}(${registryVar},${envDataVar}.updateSettings,{environmentId:id,input:{patch:{speechPostProcessingModelSelection:selection}}},{label:"t3ca-set-model",reportFailure:!1,reportDefect:!1});if(res&&res._tag==="Failure")throw new Error("切换模型失败，请检查当前连接权限");return res}});`;
+  const snippet = `;(()=>{const __getPrepared=${getPreparedExpr};const __getLocalEnvId=${getLocalEnvIdExpr};const __countEnvModels=(provs)=>{let avail=0,restr=0;if(!Array.isArray(provs))return{avail,restr};for(const p of provs){if(!p||p.enabled===!1)continue;const cnt=Array.isArray(p.models)?p.models.length:0;if(p.supportsTextGeneration===!1||p.availability==="unavailable"||p.status==="error"){restr+=1}else{avail+=cnt}}return{avail,restr}};const __listEnvs=()=>{const out=[];const seen=new Set();const localId=__getLocalEnvId();const provMap=(()=>{try{return ${registryVar}.get(${providersStoreVar}.providersByEnvironmentAtom)}catch{return null}})();const presMap=(()=>{try{return ${providersStoreVar}.presentationsAtom?${registryVar}.get(${providersStoreVar}.presentationsAtom):null}catch{return null}})();const addId=(id)=>{if(!id||seen.has(id))return;seen.add(id);const pres=presMap?.get?.(id)??null;const provs=provMap?.get?.(id)??[];const prep=__getPrepared(id);const kind=pres?.entry?.target?._tag||pres?.entry?.target?.kind||pres?.entry?.kind||"";const isLocal=(localId!==null&&id===localId)||kind==="PrimaryConnectionTarget"||kind==="local";const rawLabel=pres?.entry?.target?.label||pres?.entry?.label||pres?.serverConfig?.environment?.label||"";const label=rawLabel||(isLocal?"本机":id);const phase=pres?.connection?.phase||(prep?"connected":"unknown");const stats=__countEnvModels(provs);out.push({environmentId:id,label,isLocal,connectionKind:kind,connectionPhase:phase,connectionError:pres?.connection?.error??null,hasPrepared:Boolean(prep),providerCount:Array.isArray(provs)?provs.length:0,availableModelCount:stats.avail,restrictedProviderCount:stats.restr})};if(localId)addId(localId);if(presMap){for(const id of presMap.keys())addId(id)}if(provMap){for(const id of provMap.keys())addId(id)}const byId=globalThis.__T3CA_BRIDGE__?._envTargetsById;if(byId){for(const id of byId.keys())addId(id)}return out};globalThis.__T3CA_BRIDGE__=Object.assign(globalThis.__T3CA_BRIDGE__||{},{bridgeVersion:3,describeModelOptions:${describeOptsExpr},getLocalEnvironmentId:__getLocalEnvId,getPrepared:__getPrepared,listEnvironments:__listEnvs,getEnvTarget:(envId)=>{if(typeof envId==="string"&&envId){return{environmentId:envId,prepared:__getPrepared(envId)}}const localId=__getLocalEnvId();if(localId){const lp=__getPrepared(localId);if(lp)return{environmentId:localId,prepared:lp}}const cur=globalThis.__T3CA_BRIDGE__?._envTarget;if(cur?.environmentId&&cur?.prepared)return cur;const map=${registryVar}.get(${providersStoreVar}.providersByEnvironmentAtom);if(map){for(const id of map.keys()){const p=__getPrepared(id);if(p)return{environmentId:id,prepared:p}}}return null},getProviders:(envId)=>{const explicit=typeof envId==="string"&&envId.length>0;const id=explicit?envId:globalThis.__T3CA_BRIDGE__?.getEnvTarget?.()?.environmentId;const map=${registryVar}.get(${providersStoreVar}.providersByEnvironmentAtom);if(id){const hit=map?.get(id);return Array.isArray(hit)?hit:[]}if(explicit)return[];for(const v of map?.values?.()??[])if(Array.isArray(v)&&v.length)return v;return[]},getSettings:(envId)=>{const explicit=typeof envId==="string"&&envId.length>0;const id=explicit?envId:globalThis.__T3CA_BRIDGE__?.getEnvTarget?.()?.environmentId;if(!id)return null;return ${registryVar}.get(${envDataVar}.settingsValueAtom(id))??null},setCleanupModel:async(selection,envId)=>{const explicit=typeof envId==="string"&&envId.length>0;const id=explicit?envId:globalThis.__T3CA_BRIDGE__?.getEnvTarget?.()?.environmentId;if(!id)throw new Error("未找到当前环境 ID");const res=await ${runMutVar}(${registryVar},${envDataVar}.updateSettings,{environmentId:id,input:{patch:{speechPostProcessingModelSelection:selection}}},{label:"t3ca-set-model",reportFailure:!1,reportDefect:!1});if(res&&res._tag==="Failure")throw new Error("切换模型失败，请检查当前环境连接权限");return res}})})();`;
 
   code = code.slice(0, fallbackExportIdx) + snippet + code.slice(fallbackExportIdx);
   fs.writeFileSync(found.filePath, code, "utf8");
-  return { file: found.fileName, registryVar, envDataVar, providersStoreVar, runMutVar, preparedFnVar, modelOptsFnVar };
+  return {
+    file: found.fileName,
+    registryVar,
+    envDataVar,
+    providersStoreVar,
+    runMutVar,
+    preparedFnVar,
+    modelOptsFnVar,
+    localEnvAtomVar,
+  };
+}
+
+// Optional 4th read-only hook: taps T3's ChatView prompt-suggestion hook to read authoritative thread.latestRun & runtime status.
+// Gracefully returns null if future T3 versions refactor ChatView (plugin automatically falls back to DOM edge detection).
+export function patchChatViewThreadState(assetsDir) {
+  const re =
+    /(function ([A-Za-z0-9_$]+)\(([A-Za-z0-9_$]+),([A-Za-z0-9_$]+),([A-Za-z0-9_$]+)\)\{)(let [A-Za-z0-9_$]+=(?:\(0,[A-Za-z0-9_$]+\.c\)|[A-Za-z0-9_$]+\.c)\(\d+\),[A-Za-z0-9_$]+=[A-Za-z0-9_$]+\(\)\.get\(\3\)\?\.settings\.promptSuggestionsEnabled===!0,)/;
+  const files = fs.readdirSync(assetsDir).filter((f) => f.endsWith(".js"));
+  const preferred = files.filter((f) => f.startsWith("ChatView-"));
+  const others = files.filter((f) => !f.startsWith("ChatView-"));
+
+  for (const name of [...preferred, ...others]) {
+    const fullPath = path.join(assetsDir, name);
+    const code = fs.readFileSync(fullPath, "utf8");
+    if (!code.includes("promptSuggestionsEnabled")) continue;
+    const match = code.match(re);
+    if (!match) continue;
+
+    const fnName = match[2];
+    const envVar = match[3];
+    const threadVar = match[4];
+    const injectedHead = `${match[1]}globalThis.__T3CA_BRIDGE__?.reportThreadState?.(${envVar},${threadVar});${match[6]}`;
+    let nextCode = code.replace(re, () => injectedHead);
+    const exportIdx = nextCode.lastIndexOf("\nexport{");
+    const fallbackExportIdx = exportIdx !== -1 ? exportIdx : nextCode.lastIndexOf("export{");
+    if (fallbackExportIdx === -1) continue;
+
+    const flagSnippet = `;globalThis.__T3CA_BRIDGE__=Object.assign(globalThis.__T3CA_BRIDGE__||{},{hasThreadStateHook:!0});`;
+    nextCode = nextCode.slice(0, fallbackExportIdx) + flagSnippet + nextCode.slice(fallbackExportIdx);
+    fs.writeFileSync(fullPath, nextCode, "utf8");
+    return { file: name, fnName, envVar, threadVar, originalCode: code };
+  }
+  return null;
 }
 
 function verifyPatchedSyntax(stagingDir, patchedAssetNames) {
@@ -523,6 +582,7 @@ export function doInstall({ appPathArg, skipSettings = false, force = false, pat
   let p1;
   let p2;
   let p3;
+  let p4 = null;
   let count = 0;
 
   try {
@@ -539,6 +599,19 @@ export function doInstall({ appPathArg, skipSettings = false, force = false, pat
     p3 = patchOwnerWindow(assetsDir);
 
     verifyPatchedSyntax(paths.stagingDir, [p1.file, p2.file, p3.file]);
+
+    // Optional 4th hook: validate independently so any syntax surprise degrades cleanly to DOM mode
+    const rawP4 = patchChatViewThreadState(assetsDir);
+    if (rawP4) {
+      try {
+        verifyPatchedSyntax(paths.stagingDir, [rawP4.file]);
+        p4 = { file: rawP4.file, fnName: rawP4.fnName, envVar: rawP4.envVar, threadVar: rawP4.threadVar };
+      } catch {
+        fs.writeFileSync(path.join(assetsDir, rawP4.file), rawP4.originalCode, "utf8");
+        p4 = null;
+      }
+    }
+
     atomicSwapFrontend(paths.stagingDir, paths.frontendDir, paths.backupFrontendDir);
   } catch (err) {
     fs.rmSync(paths.stagingDir, { recursive: true, force: true });
@@ -565,15 +638,27 @@ export function doInstall({ appPathArg, skipSettings = false, force = false, pat
     asarSize: stat.size,
     frontendDir: paths.frontendDir,
     previousCustomFrontend,
-    hooks: { attachmentImage: p1, composerSpeechButton: p2, ownerWindow: p3 },
+    hooks: {
+      attachmentImage: p1,
+      composerSpeechButton: p2,
+      ownerWindow: p3,
+      chatViewThreadState: p4,
+    },
   };
   fs.writeFileSync(paths.metaPath, JSON.stringify(meta, null, 2) + "\n", "utf8");
 
   console.log(`已原子同步前端文件 ${count} 个 -> ${paths.frontendDir}`);
-  console.log("三处桥接钩子注入并通过语法校验：");
+  console.log("桥接钩子注入并通过语法校验：");
   console.log(`  1. ${p1.file} (postProcess=${p1.kkName}, runner=${p1.pqName})`);
   console.log(`  2. ${p2.file} (env=${p2.inputVar}, prepared=${p2.preparedVar})`);
-  console.log(`  3. ${p3.file} (registry=${p3.registryVar}, envData=${p3.envDataVar}, mut=${p3.runMutVar}, modelOpts=${p3.modelOptsFnVar || "none"})`);
+  console.log(
+    `  3. ${p3.file} (registry=${p3.registryVar}, envData=${p3.envDataVar}, mut=${p3.runMutVar}, modelOpts=${p3.modelOptsFnVar || "none"}, localEnv=${p3.localEnvAtomVar || "fallback"})`,
+  );
+  if (p4) {
+    console.log(`  4. ${p4.file} (threadState=${p4.fnName}, env=${p4.envVar}, thread=${p4.threadVar})`);
+  } else {
+    console.log("  4. ChatView 线程状态钩子未命中（已自动降级为 DOM 边沿检测模式）");
+  }
   if (!skipSettings) {
     console.log(`已启用 desktop-settings.json -> customFrontend.directory = ${paths.frontendDir}`);
   }
@@ -691,6 +776,9 @@ export function doDoctor({ appPathArg, paths = resolvePaths() } = {}) {
   if (status.installed && !status.upToDate) {
     console.log("\n[提示] 检测到 T3 Code 已更新，请运行 sync 命令同步新版前端。");
   }
+  console.log(
+    "\n[多机器协作说明] 本插件运行在当前 T3 桌面端前端，连接任意远程/云端环境时自动生效（无需在无头远端服务器重复安装）。以上诊断仅检查本机环境；远程环境的模型可用性与执行路由请在输入框右下角「助手设置」中按环境查看与切换。",
+  );
 }
 
 function escapeXml(str) {

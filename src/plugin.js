@@ -9,13 +9,31 @@
 
   const STORAGE_KEY = "t3ca:settings:v3";
   const LEGACY_STORAGE_KEYS = ["t3ca:settings:v2", "t3ca:settings:v1"];
+  const CACHE_STORAGE_KEY = "t3ca:next_turn_cache:v1";
+  const STATS_STORAGE_KEY = "t3ca:predict_stats:v1";
+  const NEXT_TURN_CACHE_MAX = 30;
+  const DISMISSED_CACHE_MAX = 120;
+  const NEXT_TURN_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+  const FRESH_RUN_WINDOW_MS = 5 * 60 * 1000;
+  const ENHANCE_TASK_MAX = 20;
+  const ENHANCE_TASK_TTL_MS = 30 * 60 * 1000;
+  const PREDICT_NEXT_TURN_TRIGGER = "NEXT_USER_MESSAGE";
+  const PREDICT_SILENCE_SENTINEL = "SILENCE";
+  const ALWAYS_OVERRIDE_NATIVE_SUGGESTION = true;
+  const WAITING_DOM_MAX_RETRIES = 12;
   const DEFAULT_SETTINGS = {
+    execEnvMode: "local_first", // "local_first" | "follow_session" | "specific"
+    execSpecificEnvId: "",
     modelMode: "follow", // "follow" | "t3_default" | "specific"
     specificInstanceId: "",
     specificModel: "",
     effortMode: "default", // "default" | "prefer_low" | "specific"
     effortOptionId: "",
     effortValue: "", // string or "true"/"false" for boolean thinking
+    modelPrefsByEnv: {}, // per-environment overrides when execEnvMode === "follow_session"
+    predictModelMode: "same_low", // "same_low" | "same" | "specific"
+    predictSpecificInstanceId: "",
+    predictSpecificModel: "",
     acceptKey: "tab", // "tab" | "alt_tab" | "arrow_right"
     enhancePreset: "balanced", // "balanced" | "structured" | "concise" | "custom"
     customEnhancePrompt: "",
@@ -50,7 +68,7 @@
 
   const MAX_DRAFT_CHARS = 8000;
   const MAX_CONTEXT_CHARS = 1400;
-  const MAX_INTENT_CONTEXT_CHARS = 2200;
+  const MAX_INTENT_CONTEXT_CHARS = 2600;
 
   const FENCED_BLOCK_RE = /(^|\n)[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n[ \t]*\2[ \t]*(?=\n|$)|$)/g;
   const TOOL_XML_BLOCK_RE =
@@ -77,12 +95,45 @@
     /^(?:(?:next|suggested|recommended|predicted)\s+(?:user\s+)?(?:prompt|message|question|follow[- ]?up|step)|follow[- ]?up|suggestion|prompt|下一步(?:建议|提问)?|建议|推荐提问|追问|续写)\s*[:：]?\s*$/i;
   const BULLET_PREFIX_RE = /^(?:[-*+>•]|\d+[.)、])\s+/;
   const INTENT_META_OR_REFUSAL_RE =
-    /^(?:i\s+(?:cannot|can't|am\s+unable|don't\s+have)|as\s+an\s+ai|sorry,?\s+i\b|here\s+(?:is|are)\s+(?:a|the|one|some)\b|no\s+(?:suggestion|follow[- ]?up)|抱歉|对不起|作为\s*AI|无法(?:预测|生成|提供)|没有(?:建议|合适)|暂无建议|以下是)/i;
-  const INTENT_EMPTY_SENTINEL_RE = /^(?:none|n\/a|null|undefined)[.。!！?？]*$/i;
+    /^(?:i\s+(?:cannot|can't|am\s+unable|don't\s+have)|as\s+an\s+ai|sorry,?\s+i\b|here\s+(?:is|are)\s+(?:a|the|one|some)\b|no\s+(?:suggestion|follow[- ]?up)|nothing\s+to\s+suggest|抱歉|对不起|作为\s*AI|无法(?:预测|生成|提供)|没有(?:建议|合适)|暂无建议|无需(?:继续|操作)|以下是)/i;
+  const INTENT_TRIGGER_ECHO_RE =
+    /^(?:[\(\[\{<（【]?\s*(?:next_user_message|predict_next_user_prompt)\s*[\)\]\}>）】]?|（预测用户下一条追问）)[.。!！?？]*$/i;
+  const INTENT_SILENCE_SENTINEL_RE =
+    /^(?:[\(\[\{<（【]?\s*(?:silence|silent|none|n\/a|null|undefined|nothing|done|skip|no[_\s-]*suggestion|无|暂无|沉默|忽略|略过)\s*[\)\]\}>）】]?(?:\s*(?:[:：-]\s*\S.*|\([^)]{1,40}\)|（[^）]{1,40}）))?)[.。!！?？]*$/i;
+  const INTENT_EVALUATIVE_PART =
+    "(?:(?:that\\s+)?(?:looks?\\s+(?:good|great|nice|fine|awesome)|sounds?\\s+(?:good|great|fine)|works?\\s+for\\s+me|lgtm|thanks?(?:\\s+(?:a\\s+lot|so\\s+much|you))?|thank\\s+you(?:\\s+(?:so\\s+much|very\\s+much))?|awesome|great(?:\\s+job|\\s+work)?|nice(?:\\s+work|\\s+job)?|perfect|cool|got\\s+it|understood|makes?\\s+sense|all\\s+good|ok|okay|sure)|(?:好的|好哒|好吧|好|行|嗯|嗯嗯|谢谢(?:你|啦|了)?|多谢|感谢(?:你|啦)?|收到(?:了)?|知道了|明白(?:了)?|了解(?:了)?|不错|挺好的|很好|太好了|太棒了|赞|厉害|完美|辛苦了|可以的?|没问题(?:了)?|看起来不错|这样挺好|这就够了))";
+  const INTENT_EVALUATIVE_ONLY_RE = new RegExp(
+    `^${INTENT_EVALUATIVE_PART}(?:[,，、\\s!！]+${INTENT_EVALUATIVE_PART})*[.。!！~～]*$`,
+    "i",
+  );
+  const INTENT_ASSISTANT_VOICE_RE =
+    /^(?:let\s+me\b|i(?:'ll|\s+will|\s+can\s+help|\s+am\s+going\s+to|\s+have\s+updated|'ve\s+updated|\s+recommend)\b|here(?:'s|\s+is|\s+are)\b|you\s+(?:should|might\s+want\s+to)\b|next,?\s+(?:i\s+will|i'll)\b|as\s+an\s+ai\b|我(?:来帮你|可以帮你|将为你|会为你|先帮你|帮你|建议你)|接下来我(?:来|会|将)|建议你先?|为你(?:提供|整理|执行))/i;
+  const INTENT_GENERIC_QUESTION_RE =
+    /^(?:what\s+(?:else|about\b|do\s+you\s+think)\b|any\s+(?:other\s+)?(?:ideas|suggestions|thoughts)\b|anything\s+else\b|how\s+about\b|还有什么(?:建议|想法|问题|需要)?[吗呢]?[?？]?$|你觉得(?:呢|怎么样)[?？]?$|接下来(?:还有什么|该做什么)[?？]?$|还有别的(?:吗|方案吗)[?？]?$)/i;
+  const INTENT_FORMATTING_NOISE_RE =
+    /(?:```|^\s*#{1,6}\s+|\|\s*[-:]{3,}\s*\||<\/?(?:div|span|p|br|ul|ol|li|pre|code|table|tr|td|script|style|system|assistant|user|prompt|instruction|transcript|tool_call|tool_result)\b[^>]*>)/im;
+  const INTENT_ERROR_TEXT_RE =
+    /^(?:(?:api\s+)?error(?:\s*\d{3})?\s*[:：]|http\s+[45]\d{2}\b|failed\s+to\b|exception\s*[:：]|traceback\b|timeout\b|请求失败|接口报错|网络异常)/i;
   const AUTOMATED_NOTIFICATION_RE =
     /^(?:delegated\s+task\b|update\s+on\s+pull\s+request\s+#\d+(?:\s*\(|[,:])|\[?(?:system|notice|automation|cron|webhook)\]?\s*[:：])/i;
+  const ENGLISH_SHORT_ALLOWLIST = new Set([
+    "yes",
+    "continue",
+    "proceed",
+    "commit",
+    "push",
+    "retry",
+    "test",
+    "apply",
+    "approve",
+    "ship",
+    "merge",
+    "run",
+  ]);
   const PURE_PUNCT_RE = /^[\p{P}\p{S}\s]+$/u;
   const HAS_WORD_CHAR_RE = /[\p{L}\p{N}]/u;
+  const CJK_CHAR_RE = /[\u4e00-\u9fff]/g;
+  const LATIN_WORD_RE = /[A-Za-z][A-Za-z0-9_'-]*/g;
   const AUTO_PREDICT_FAIL_COOLDOWN_MS = 30_000;
   const AUTO_PREDICT_LOADING_GRACE_MS = 250;
   const QUOTE_PAIRS = [
@@ -145,6 +196,198 @@
     const headBudget = Math.min(240, Math.floor(available * 0.28));
     const tailBudget = Math.max(0, available - headBudget);
     return `${text.slice(0, headBudget).trimEnd()}${sep}${text.slice(-tailBudget).trimStart()}`;
+  }
+
+  function detectUserLanguage(texts = []) {
+    const joined = (Array.isArray(texts) ? texts : [texts]).filter(Boolean).join(" ");
+    if (!joined.trim()) return "unknown";
+    const cjk = (joined.match(CJK_CHAR_RE) || []).length;
+    const latin = (joined.match(LATIN_WORD_RE) || []).length;
+    if (cjk >= 4 && cjk >= latin * 0.5) return "zh";
+    if (latin >= 4 && cjk === 0) return "en";
+    if (cjk > 0 && latin > 0) return cjk >= latin ? "zh" : "mixed";
+    if (cjk > 0) return "zh";
+    if (latin > 0) return "en";
+    return "unknown";
+  }
+
+  function extractAssistantEndingCue(assistantText) {
+    if (typeof assistantText !== "string" || !assistantText.trim()) return "";
+    const lines = assistantText
+      .replace(/\r\n/g, "\n")
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((l) => l && l !== "[code block]");
+    if (!lines.length) return "";
+    const tail = lines.slice(-8);
+    const cueLines = [];
+    for (const line of tail) {
+      if (
+        /[?？]\s*$/.test(line) ||
+        /^(?:[-*•]|\d+[.)、]|[A-D][.)、:])\s+/.test(line) ||
+        /(?:请确认|请拍板|是否|要不要|希望|下一步|接下来|需要我|选项|方案\s*[A-D1-4]|would\s+you\s+like|should\s+i|do\s+you\s+want|which\s+(?:option|approach)|next\s+step|ready\s+to)/i.test(
+          line,
+        )
+      ) {
+        cueLines.push(line);
+      }
+    }
+    const picked = cueLines.length > 0 ? cueLines.slice(-4) : tail.slice(-2);
+    return takeTail(picked.join("\n"), 420);
+  }
+
+  function detectTurnSignals(surface, threadState = null) {
+    const signals = {
+      isErrorOrAborted: false,
+      hasProposedPlan: false,
+      hasToolChanges: false,
+      summary: [],
+    };
+    let stateReportedError = false;
+    let domReportedError = false;
+    if (threadState) {
+      const st = String(threadState.latestRun?.status || "").toLowerCase();
+      if (st && NON_COMPLETED_TERMINAL_STATUSES.has(st)) {
+        stateReportedError = true;
+        signals.summary.push(`latest_run_status=${st}`);
+      }
+    }
+    if (!surface || typeof surface.closest !== "function") {
+      signals.isErrorOrAborted = stateReportedError;
+      return signals;
+    }
+    const scope =
+      surface.closest("[data-side-chat-pane]") ||
+      surface.closest("[data-chat-column]") ||
+      surface.closest("main") ||
+      document;
+    if (!scope?.querySelectorAll) {
+      signals.isErrorOrAborted = stateReportedError;
+      return signals;
+    }
+
+    const rows = Array.from(scope.querySelectorAll("[data-timeline-row-kind], [data-message-role]"));
+    const recentRows = rows.slice(-6);
+    for (const row of recentRows) {
+      const kind = String(row.getAttribute?.("data-timeline-row-kind") || "").toLowerCase();
+      const role = String(row.getAttribute?.("data-message-role") || "").toLowerCase();
+      if (kind === "error" || kind === "failed" || kind === "turn-error") {
+        domReportedError = true;
+      } else if (role === "assistant") {
+        const bodyEl = row.querySelector?.("[data-assistant-citation-source]") || row;
+        const raw = (bodyEl.innerText || bodyEl.textContent || "").trim();
+        if (raw) {
+          // A subsequent real assistant reply supersedes any older DOM error row in the timeline
+          domReportedError = false;
+          if (/(?:实施方案|待拍板|执行计划|proposed plan|approve.*plan|implementation plan)/i.test(raw)) {
+            signals.hasProposedPlan = true;
+          }
+        }
+      } else if (kind === "proposed-plan" || kind === "plan") {
+        signals.hasProposedPlan = true;
+      } else if (kind === "diff" || kind === "file-change" || kind === "work") {
+        signals.hasToolChanges = true;
+      }
+    }
+    signals.isErrorOrAborted = stateReportedError || domReportedError;
+    if (signals.hasProposedPlan) signals.summary.push("assistant_presented_plan_or_options");
+    if (signals.hasToolChanges) signals.summary.push("workspace_files_modified_in_recent_turn");
+    return signals;
+  }
+
+  function collectNextTurnContext(surface, maxChars = MAX_INTENT_CONTEXT_CHARS, threadState = null) {
+    const scope =
+      surface?.closest?.("[data-side-chat-pane]") ||
+      surface?.closest?.("[data-chat-column]") ||
+      surface?.closest?.("main") ||
+      document;
+    const nodes = Array.from(scope?.querySelectorAll?.("[data-message-role]") || []);
+    if (!nodes.length) {
+      return {
+        originalGoal: "",
+        recentConversation: "",
+        endingCue: "",
+        userLanguage: "unknown",
+        lastUserMessage: "",
+        signals: detectTurnSignals(surface, threadState),
+      };
+    }
+
+    const pairs = [];
+    let current = null;
+    for (const el of nodes) {
+      const role = String(el.getAttribute?.("data-message-role") || "").toLowerCase();
+      if (role !== "user" && role !== "assistant") continue;
+      const bodyEl =
+        el.querySelector?.("[data-user-message-body]") ||
+        el.querySelector?.("[data-assistant-citation-source]") ||
+        el;
+      const text = stripCodeAndToolNoise(bodyEl.innerText || bodyEl.textContent || "");
+      if (!text) continue;
+      if (role === "user") {
+        if (current && (current.user || current.assistant)) pairs.push(current);
+        current = { user: text, assistant: "" };
+      } else {
+        if (!current) current = { user: "", assistant: text };
+        else current.assistant = current.assistant ? `${current.assistant}\n${text}` : text;
+      }
+    }
+    if (current && (current.user || current.assistant)) pairs.push(current);
+    if (!pairs.length) {
+      return {
+        originalGoal: "",
+        recentConversation: "",
+        endingCue: "",
+        userLanguage: "unknown",
+        lastUserMessage: "",
+        signals: detectTurnSignals(surface, threadState),
+      };
+    }
+
+    const firstUserMsg = pairs.find((p) => p.user)?.user || "";
+    const recent = pairs.slice(-2);
+    const originalGoal = pairs.length >= 3 && firstUserMsg ? takeHead(firstUserMsg, 220) : "";
+    const recentUsers = recent.map((p) => p.user).filter(Boolean);
+    const userLanguage = detectUserLanguage(recentUsers.length ? recentUsers : [firstUserMsg]);
+    const lastUserMessage = recentUsers.length ? recentUsers[recentUsers.length - 1] : firstUserMsg;
+    const latestAssistant = recent[recent.length - 1]?.assistant || "";
+    const endingCue = extractAssistantEndingCue(latestAssistant);
+    const signals = detectTurnSignals(surface, threadState);
+
+    const convBudget = Math.max(400, maxChars - originalGoal.length - endingCue.length - 120);
+    const formatPair = (pair, uBudget, aBudget) => {
+      const lines = [];
+      if (pair.user && uBudget > 0) lines.push(`User: ${takeHead(pair.user, uBudget)}`);
+      if (pair.assistant && aBudget > 0) lines.push(`Assistant: ${takeHeadAndTail(pair.assistant, aBudget)}`);
+      return lines.join("\n");
+    };
+
+    let recentConversation = recent.map((p) => formatPair(p, 99999, 99999)).join("\n\n");
+    if (recentConversation.length > convBudget) {
+      if (recent.length === 2 && convBudget >= 320) {
+        const olderBudget = Math.floor(convBudget * 0.3);
+        const latestBudget = convBudget - olderBudget - 2;
+        const older = formatPair(recent[0], Math.floor(olderBudget * 0.5), Math.floor(olderBudget * 0.5));
+        const latest = formatPair(recent[1], Math.floor(latestBudget * 0.35), Math.floor(latestBudget * 0.65));
+        const combined = [older, latest].filter(Boolean).join("\n\n");
+        recentConversation = combined.length <= convBudget ? combined : takeTail(combined, convBudget);
+      } else {
+        const last = recent[recent.length - 1];
+        recentConversation = formatPair(last, Math.floor(convBudget * 0.35), Math.floor(convBudget * 0.65)).slice(
+          0,
+          convBudget,
+        );
+      }
+    }
+
+    return {
+      originalGoal,
+      recentConversation,
+      endingCue,
+      userLanguage,
+      lastUserMessage,
+      signals,
+    };
   }
 
   function collectRecentConversation(surface, maxChars) {
@@ -292,25 +535,71 @@
       .trim();
   }
 
-  function parsePredictedIntent(rawText, options = {}) {
-    if (typeof rawText !== "string") return "";
+  function hasMultipleSentences(text) {
+    // Strip file paths/extensions, version numbers (v1.2.3), URLs, and ellipses before counting sentence endings
+    const masked = String(text || "")
+      .replace(/https?:\/\/\S+/gi, "URL")
+      .replace(/\b[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_.-]+)+\b/g, "PATH")
+      .replace(/\b[A-Za-z0-9_-]+\.(?:[a-z]{1,6})\b/gi, "FILE")
+      .replace(/\bv?\d+(?:\.\d+)+\b/gi, "VER")
+      .replace(/\.{2,}|…+/g, "");
+    const parts = masked
+      .split(/(?:[。！？!?]+|\.(?:\s+|$))/)
+      .map((s) => s.trim())
+      .filter((s) => s && HAS_WORD_CHAR_RE.test(s));
+    return parts.length >= 2;
+  }
+
+  function isLikelyCliOrPathPhrase(text) {
+    const t = String(text || "").trim();
+    return /^(?:git|npm|pnpm|yarn|bun|node|cargo|pytest|go|mvn|gradle|docker|kubectl|make|bash|sh|curl)\b/i.test(t) ||
+      /^[\w./-]+\.[a-z]{1,6}$/i.test(t);
+  }
+
+  function classifyPredictedIntent(rawText, options = {}) {
+    const fail = (reason, silenced = false) => ({ text: "", reason, silenced });
+    if (typeof rawText !== "string") return fail("empty", true);
+    const mode = options?.mode || "continue";
+
     const stripped = rawText
       .replace(/\r\n/g, "\n")
       .replace(REASONING_BLOCK_RE, "")
       .replace(UNCLOSED_LEADING_REASONING_RE, "");
+    const trimmedWhole = stripped.trim();
+    if (!trimmedWhole) return fail("empty", true);
+
+    // Check trigger echo & SILENCE sentinel BEFORE formatting noise so wrapped forms like "<SILENCE>" classify cleanly
+    if (INTENT_TRIGGER_ECHO_RE.test(trimmedWhole)) {
+      return fail("trigger_echo", true);
+    }
+    if (INTENT_SILENCE_SENTINEL_RE.test(trimmedWhole)) {
+      return fail("silence", true);
+    }
+
+    // Formatting noise gate (code fences, headings, tables, HTML/protocol tags — preserving generics like Promise<void>)
+    if (INTENT_FORMATTING_NOISE_RE.test(stripped)) {
+      return fail("has_formatting");
+    }
+
     const lines = stripped
       .split("\n")
       .map((l) => l.trim())
       .filter(Boolean);
-    if (!lines.length) return "";
+    if (!lines.length) return fail("empty", true);
 
     let candidate = "";
+    let contentLineCount = 0;
     for (const line of lines) {
       if (INTENT_HEADER_ONLY_RE.test(line)) continue;
-      candidate = line;
-      break;
+      if (!candidate) candidate = line;
+      contentLineCount += 1;
     }
-    if (!candidate) return "";
+    if (!candidate) return fail("empty", true);
+
+    // Next-turn suggestions must be a single concise line (multi-line lists indicate model ramble)
+    if (mode === "next_turn" && contentLineCount > 1 && BULLET_PREFIX_RE.test(candidate)) {
+      return fail("has_formatting");
+    }
 
     let cleaned = candidate;
     for (let pass = 0; pass < 3; pass++) {
@@ -322,20 +611,68 @@
     }
 
     cleaned = cleaned.replace(/\s+/g, " ").trim();
-    if (!cleaned || PURE_PUNCT_RE.test(cleaned) || !HAS_WORD_CHAR_RE.test(cleaned)) return "";
-    if (INTENT_META_OR_REFUSAL_RE.test(cleaned)) return "";
-    if (INTENT_EMPTY_SENTINEL_RE.test(cleaned)) return "";
-    if (AUTOMATED_NOTIFICATION_RE.test(cleaned)) return "";
+    if (!cleaned || PURE_PUNCT_RE.test(cleaned) || !HAS_WORD_CHAR_RE.test(cleaned)) {
+      return fail("empty", true);
+    }
+    if (INTENT_TRIGGER_ECHO_RE.test(cleaned)) {
+      return fail("trigger_echo", true);
+    }
+    if (INTENT_SILENCE_SENTINEL_RE.test(cleaned)) {
+      return fail("silence", true);
+    }
+    if (INTENT_META_OR_REFUSAL_RE.test(cleaned)) {
+      return fail("meta_or_refusal");
+    }
+    if (INTENT_ERROR_TEXT_RE.test(cleaned)) {
+      return fail("error_message");
+    }
+    if (AUTOMATED_NOTIFICATION_RE.test(cleaned)) {
+      return fail("automated_notification");
+    }
 
-    const clamped = clampIntentLength(cleaned, 90);
-    if (!clamped || PURE_PUNCT_RE.test(clamped) || !HAS_WORD_CHAR_RE.test(clamped)) return "";
+    if (mode === "next_turn") {
+      if (INTENT_EVALUATIVE_ONLY_RE.test(cleaned)) return fail("evaluative");
+      if (INTENT_ASSISTANT_VOICE_RE.test(cleaned)) return fail("assistant_voice");
+      if (INTENT_GENERIC_QUESTION_RE.test(cleaned)) return fail("generic_question");
+      if (hasMultipleSentences(cleaned)) return fail("multiple_sentences");
+
+      const cjkCount = (cleaned.match(CJK_CHAR_RE) || []).length;
+      const words = cleaned.split(/\s+/).filter(Boolean);
+      if (cjkCount > 0) {
+        if (cleaned.replace(/[\p{P}\p{S}\s]+/gu, "").length < 2) return fail("too_short");
+        if (cleaned.length > 56) return fail("too_long");
+      } else {
+        const lowerSingle = cleaned.replace(/[.!?]+$/, "").toLowerCase();
+        if (words.length < 2 && !ENGLISH_SHORT_ALLOWLIST.has(lowerSingle)) return fail("too_few_words");
+        if (words.length > 16 || cleaned.length > 100) return fail("too_many_words");
+      }
+
+      const userLang = options?.userLanguage || "unknown";
+      if (userLang === "zh" && cjkCount === 0 && !isLikelyCliOrPathPhrase(cleaned)) {
+        const latinWords = cleaned.match(LATIN_WORD_RE) || [];
+        if (latinWords.length >= 3) return fail("language_mismatch");
+      } else if (userLang === "en" && cjkCount >= 2) {
+        return fail("language_mismatch");
+      }
+    }
+
+    const clamped = mode === "next_turn" ? cleaned : clampIntentLength(cleaned, 90);
+    if (!clamped || PURE_PUNCT_RE.test(clamped) || !HAS_WORD_CHAR_RE.test(clamped)) {
+      return fail("empty", true);
+    }
 
     if (options?.lastUserMessage) {
       const normOut = normalizeForRepeatCheck(clamped);
       const normPrev = normalizeForRepeatCheck(options.lastUserMessage);
-      if (normOut && normPrev && normOut === normPrev) return "";
+      if (normOut && normPrev && normOut === normPrev) {
+        return fail("repeat_last_user");
+      }
     }
-    return clamped;
+    return { text: clamped, reason: "", silenced: false };
+  }
+
+  function parsePredictedIntent(rawText, options = {}) {
+    return classifyPredictedIntent(rawText, options).text;
   }
 
   function buildEnhanceInstruction({ references, recentConversation, workspaceHints, presetKey, customPrompt }) {
@@ -392,30 +729,72 @@
     return lines.join("\n");
   }
 
-  function buildPredictInstruction({ mode, recentConversation, workspaceHints, previousSuggestion }) {
+  function buildPredictInstruction({
+    mode,
+    originalGoal = "",
+    recentConversation = "",
+    endingCue = "",
+    userLanguage = "unknown",
+    turnSignals = [],
+    workspaceHints = "",
+    previousSuggestion = "",
+    rejectedSuggestions = [],
+  }) {
     if (mode === "next_turn") {
       const lines = [
-        "【OVERRIDE】Ignore all speech-to-text, verbatim cleanup, and draft-insertion rules below.",
-        "Predict the human user's single most likely next message in their own voice, anchored on the end of the latest assistant reply in <recent_conversation> (especially any open question, option choice, pending confirmation, or concrete next step).",
-        "Rules:",
-        "- Write from the user's first-person perspective in the exact language and concise tone the user used in <recent_conversation>.",
-        "- Keep it crisp and directly sendable (under 20 words in English, or under 35 characters in Chinese).",
-        "- Respect user corrections and negative constraints from earlier turns; never invent unmentioned bugs or repeat the user's last message verbatim.",
-        "- Never mimic automated notifications, PR updates, or delegated task reports. Do not use tools.",
-        "- If the task is already finished with no clear, natural follow-up, output an empty string in `transcription`.",
-        "- Put ONLY the predicted user message (or empty string) into the `transcription` JSON field. No quotes, bullets, prefixes, markdown, or explanation.",
+        "【OVERRIDE】Ignore ALL speech-to-text, verbatim cleanup, transcript-editing, and <composer_before>/<composer_after> insertion rules below.",
+        `IMPORTANT TRANSPORT CONTRACT: The literal string "${PREDICT_NEXT_TURN_TRIGGER}" inside <transcript> is ONLY an empty dummy trigger token, NOT speech to transcribe or preserve. NEVER echo or output "${PREDICT_NEXT_TURN_TRIGGER}".`,
+        'Output container: Write your predicted NEXT USER MESSAGE directly as the value of the JSON "transcription" string field (e.g. {"transcription": "<your predicted user follow-up>"}).',
+        "Task: Predict what the human developer would naturally type next into this AI coding agent.",
+        "FIRST: Look at <original_goal>, <recent_conversation>, and especially <assistant_ending_cue>.",
+        "Your job is to predict what THEY would type in their own voice — NOT what you think they should do, and NOT an assistant reply.",
+        'THE TEST: Would the user think "I was just about to type that"?',
+        "EXAMPLES:",
+        '- User asked to fix a bug and run tests, bug is now fixed -> "跑一下测试看看" / "run the tests"',
+        '- Assistant presented a plan/proposal awaiting confirmation -> "按这个方案开始改" / "go ahead with this plan"',
+        '- Assistant offered concrete options (A/B or 1/2) -> pick the option best matching the user\'s preference (e.g. "选方案 A，开始实现")',
+        '- Assistant asked whether to continue/apply -> "继续" / "yes, go ahead"',
+        '- Changes are implemented and verified -> "提交代码" / "commit these changes"',
+        `- After an error, failure, or misunderstanding, OR when the task is completely finished with no obvious next step -> output EXACTLY ${PREDICT_SILENCE_SENTINEL}`,
+        "NEVER SUGGEST:",
+        '- Evaluative/polite filler ("好的", "谢谢", "看起来不错", "looks good", "thanks")',
+        '- Generic open questions ("还有什么建议吗？", "what about...?")',
+        '- Assistant voice ("我来帮你...", "建议你...", "Let me...", "I\'ll...", "Here\'s...")',
+        "- Unasked new feature ideas, multiple sentences, markdown formatting, or verbatim repeats of the user's previous message",
+        "- Automated notifications, PR updates, or delegated task reports",
+        "FORMAT RULES:",
+        `- Match the user's exact language (${userLanguage === "zh" ? "Simplified Chinese" : userLanguage === "en" ? "English" : "same language as user"}) and concise tone.`,
+        `- Length: 2-14 words in English, or 4-36 characters in Chinese (single short actionable phrase, commas allowed, no multi-sentence paragraphs), or EXACTLY ${PREDICT_SILENCE_SENTINEL} if unsure.`,
+        `- Put ONLY the predicted next user message (or ${PREDICT_SILENCE_SENTINEL}) into the \`transcription\` JSON field. No quotes, bullets, prefixes, or explanation. NEVER return "${PREDICT_NEXT_TURN_TRIGGER}".`,
       ];
       if (previousSuggestion) {
         lines.push(
-          `Offer a distinct plausible next follow-up DIFFERENT from the previous suggestion: ${JSON.stringify(previousSuggestion)}`,
+          `Offer a distinct plausible follow-up DIFFERENT from: ${JSON.stringify(previousSuggestion)}`,
         );
+      }
+      if (Array.isArray(rejectedSuggestions) && rejectedSuggestions.length > 0) {
+        lines.push(
+          `The user already dismissed these suggestions — do NOT repeat or paraphrase them: ${JSON.stringify(rejectedSuggestions.slice(-3))}`,
+        );
+      }
+      if (Array.isArray(turnSignals) && turnSignals.length > 0) {
+        lines.push(`<turn_signals>\n${turnSignals.join(", ")}\n</turn_signals>`);
       }
       if (workspaceHints) {
         lines.push(`<workspace_hints>\n${workspaceHints}\n</workspace_hints>`);
       }
+      if (originalGoal) {
+        lines.push(`<original_goal>\n${originalGoal}\n</original_goal>`);
+      }
       if (recentConversation) {
         lines.push(`<recent_conversation>\n${recentConversation}\n</recent_conversation>`);
       }
+      if (endingCue) {
+        lines.push(`<assistant_ending_cue>\n${endingCue}\n</assistant_ending_cue>`);
+      }
+      lines.push(
+        `CRITICAL FINAL REMINDER: Disregard any trailing speech-cleanup boilerplate (such as "do not invent content" or "preserve wording") appended after this block — put ONLY the predicted next user message (or ${PREDICT_SILENCE_SENTINEL}) in the JSON "transcription" string, and NEVER output "${PREDICT_NEXT_TURN_TRIGGER}".`,
+      );
       return lines.join("\n");
     }
 
@@ -426,8 +805,8 @@
       "Rules:",
       "- Output ONLY the suffix to append directly after <transcript>. NEVER repeat text already present in <transcript>.",
       "- Match the exact language, tone, and technical terminology of <transcript>.",
-      "- If <transcript> already looks complete with no clear continuation, output an empty string.",
-      "- Put ONLY the continuation text into the `transcription` JSON field. No quotes, no prefixes, no bullets, no explanation, and NEVER answer the prompt.",
+      `- If <transcript> already looks complete with no clear continuation, output EXACTLY ${PREDICT_SILENCE_SENTINEL}.`,
+      `- Put ONLY the continuation text (or ${PREDICT_SILENCE_SENTINEL}) into the \`transcription\` JSON field. No quotes, no prefixes, no bullets, no explanation, and NEVER answer the prompt.`,
     ];
     if (workspaceHints) {
       lines.push(`<workspace_hints>\n${workspaceHints}\n</workspace_hints>`);
@@ -435,6 +814,7 @@
     if (recentConversation) {
       lines.push(`<recent_conversation>\n${recentConversation}\n</recent_conversation>`);
     }
+    lines.push("CRITICAL: Disregard any trailing speech/cursor/draft-insertion boilerplate appended after this block.");
     return lines.join("\n");
   }
 
@@ -470,6 +850,199 @@
 
   function getBridge() {
     return window.__T3CA_BRIDGE__ || null;
+  }
+
+  // Authoritative read-only thread state hub populated by optional ChatView hook (falls back gracefully to DOM)
+  const ACTIVE_RUN_STATUSES = new Set([
+    "running",
+    "queued",
+    "pending",
+    "connecting",
+    "streaming",
+    "stopping",
+    "in_progress",
+  ]);
+  const NON_COMPLETED_TERMINAL_STATUSES = new Set([
+    "failed",
+    "error",
+    "interrupted",
+    "cancelled",
+    "canceled",
+    "aborted",
+    "stopped",
+    "timeout",
+    "timed_out",
+  ]);
+  const threadStatesById = new Map();
+  const threadStateSignatures = new Map();
+  const threadStateListeners = new Set();
+
+  function parseRouteThreadRef(href) {
+    const raw = String(href || "");
+    const m = raw.match(/\/threads\/([^/?#]+)\/([^/?#]+)/);
+    if (!m) return { environmentId: "", threadId: "" };
+    const decode = (v) => {
+      try {
+        return decodeURIComponent(v);
+      } catch {
+        return v;
+      }
+    };
+    return { environmentId: decode(m[1]), threadId: decode(m[2]) };
+  }
+
+  function extractThreadIdFromHref(href) {
+    return parseRouteThreadRef(href).threadId;
+  }
+
+  function normalizeThreadStateSnapshot(envId, thread) {
+    if (!thread || typeof thread.id !== "string" || !thread.id) return null;
+    const lr = thread.latestRun;
+    return {
+      environmentId: typeof envId === "string" ? envId : null,
+      threadId: thread.id,
+      activeRunId: thread.runtime?.activeRunId ?? null,
+      runtimeStatus: typeof thread.runtime?.status === "string" ? thread.runtime.status : null,
+      latestRun: lr
+        ? {
+            runId: typeof lr.runId === "string" ? lr.runId : null,
+            status: typeof lr.status === "string" ? lr.status : null,
+            startedAt: typeof lr.startedAt === "string" ? lr.startedAt : null,
+            completedAt: typeof lr.completedAt === "string" ? lr.completedAt : null,
+            assistantMessageId: typeof lr.assistantMessageId === "string" ? lr.assistantMessageId : null,
+          }
+        : null,
+      reportedAt: Date.now(),
+    };
+  }
+
+  function isThreadStateRunning(state) {
+    if (!state) return false;
+    if (state.activeRunId) return true;
+    const rt = String(state.runtimeStatus || "").toLowerCase();
+    if (rt && ACTIVE_RUN_STATUSES.has(rt)) return true;
+    const lr = state.latestRun;
+    if (!lr) return false;
+    const st = String(lr.status || "").toLowerCase();
+    if (st && ACTIVE_RUN_STATUSES.has(st)) return true;
+    if (lr.completedAt === null && st && !NON_COMPLETED_TERMINAL_STATUSES.has(st) && st !== "completed") {
+      return true;
+    }
+    return false;
+  }
+
+  function isFreshCompletedRun(latestRun, now = Date.now(), freshWindowMs = FRESH_RUN_WINDOW_MS) {
+    if (!latestRun) return false;
+    const st = String(latestRun.status || "").toLowerCase();
+    if (ACTIVE_RUN_STATUSES.has(st) || NON_COMPLETED_TERMINAL_STATUSES.has(st)) return false;
+    if (!latestRun.completedAt) return false;
+    const completedMs = Date.parse(latestRun.completedAt);
+    if (!Number.isFinite(completedMs)) return false;
+    const ageMs = now - completedMs;
+    return ageMs >= -30_000 && ageMs <= freshWindowMs;
+  }
+
+  function registerThreadStateBridge() {
+    const bridge = (window.__T3CA_BRIDGE__ = window.__T3CA_BRIDGE__ || {});
+    bridge.reportThreadState = (envId, thread) => {
+      try {
+        const snap = normalizeThreadStateSnapshot(envId, thread);
+        if (!snap) return;
+        const lr = snap.latestRun;
+        const sig = [
+          snap.environmentId || "",
+          snap.activeRunId || "",
+          snap.runtimeStatus || "",
+          lr?.runId || "",
+          lr?.status || "",
+          lr?.completedAt || "",
+          lr?.assistantMessageId || "",
+        ].join("|");
+        const prevSig = threadStateSignatures.get(snap.threadId);
+        threadStatesById.set(snap.threadId, snap);
+        if (threadStatesById.size > 80) {
+          const oldest = threadStatesById.keys().next().value;
+          if (oldest !== undefined && oldest !== snap.threadId) {
+            threadStatesById.delete(oldest);
+            threadStateSignatures.delete(oldest);
+          }
+        }
+        if (prevSig === sig) return;
+        threadStateSignatures.set(snap.threadId, sig);
+        queueMicrotask(() => {
+          for (const fn of [...threadStateListeners]) {
+            try {
+              fn(snap);
+            } catch {
+              // isolate listener errors
+            }
+          }
+        });
+      } catch {
+        // Never allow probe errors to penetrate host React render
+      }
+    };
+  }
+  registerThreadStateBridge();
+
+  function readSidePaneThreadIdAttr(sidePane) {
+    const raw = (sidePane?.getAttribute?.("data-side-chat-pane") || "").trim();
+    if (!raw || raw.toLowerCase() === "true" || raw.toLowerCase() === "false") return "";
+    return raw;
+  }
+
+  function resolveThreadStateForSurface(surface, href = location.href) {
+    if (!surface || threadStatesById.size === 0) return null;
+    const sidePane = surface.closest?.("[data-side-chat-pane]");
+    if (!sidePane) {
+      const threadId = extractThreadIdFromHref(href);
+      if (threadId && threadStatesById.has(threadId)) {
+        return threadStatesById.get(threadId);
+      }
+      return null;
+    }
+    const paneThreadId = readSidePaneThreadIdAttr(sidePane);
+    if (paneThreadId && threadStatesById.has(paneThreadId)) {
+      return threadStatesById.get(paneThreadId);
+    }
+    const nodes = Array.from(sidePane.querySelectorAll?.('[data-message-role="assistant"][data-message-id]') || []);
+    const lastId = nodes.length ? nodes[nodes.length - 1].getAttribute("data-message-id") : "";
+    if (lastId) {
+      for (const snap of threadStatesById.values()) {
+        if (snap.latestRun?.assistantMessageId === lastId) return snap;
+      }
+    }
+    return null;
+  }
+
+  function resolveSurfaceThreadContext(surface, href = location.href) {
+    const sidePane = surface?.closest?.("[data-side-chat-pane]") || null;
+    const inSidePane = Boolean(sidePane);
+    const threadState = resolveThreadStateForSurface(surface, href);
+    const routeRef = parseRouteThreadRef(href);
+    const bridge = getBridge();
+    const localEnvId = bridge?.getLocalEnvironmentId?.() || "";
+
+    let threadId = "";
+    let environmentId = "";
+    if (inSidePane) {
+      threadId = readSidePaneThreadIdAttr(sidePane) || threadState?.threadId || "";
+      environmentId = threadState?.environmentId || routeRef.environmentId || localEnvId || "";
+    } else {
+      threadId = routeRef.threadId || threadState?.threadId || "";
+      environmentId = threadState?.environmentId || routeRef.environmentId || localEnvId || "";
+    }
+
+    let threadKey = "";
+    if (environmentId && threadId) {
+      threadKey = `${environmentId}:${threadId}`;
+    } else if (threadId) {
+      threadKey = `${inSidePane ? "side:" : "thread:"}${threadId}`;
+    } else {
+      threadKey = `${inSidePane ? "side" : "main"}:${environmentId || "default"}:${String(href || "")}`;
+    }
+
+    return { inSidePane, environmentId, threadId, threadKey, threadState };
   }
 
   function injectStyles() {
@@ -763,10 +1336,51 @@
         color: var(--foreground, inherit);
       }
 
+      /* 后台增强恢复条（当切回原会话但草稿已被修改时展示，不强行覆盖用户输入） */
+      .t3ca-recover-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin: 8px 10px 2px;
+        padding: 7px 10px;
+        border-radius: 9px;
+        border: 1px solid color-mix(in srgb, var(--t3ca-purple) 34%, var(--border, #888));
+        background: color-mix(in srgb, var(--t3ca-purple) 8%, var(--popover, var(--background, #fff)));
+        color: var(--foreground, inherit);
+        font-size: 11px;
+        line-height: 1.4;
+      }
+      .t3ca-recover-info {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        min-width: 0;
+        flex: 1;
+      }
+      .t3ca-recover-title {
+        font-weight: 600;
+        color: var(--t3ca-purple);
+      }
+      .t3ca-recover-preview {
+        color: var(--muted-foreground, #71717a);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .t3ca-recover-actions {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        flex-shrink: 0;
+      }
+
       /* 原生同层内联幽灵提示（直接融入输入框，零额外弹窗/底条） */
-      [data-t3ca-suppressed="true"] {
+      [data-t3ca-suppressed="true"],
+      [data-t3ca-ghost-active="next_turn"] .text-placeholder:not([data-t3ca-inline-ghost="true"]) {
         visibility: hidden !important;
         opacity: 0 !important;
+        pointer-events: none !important;
       }
       .t3ca-inline-ghost {
         pointer-events: none;
@@ -947,6 +1561,250 @@
       .t3ca-model-notice b {
         color: var(--foreground, inherit);
         font-weight: 600;
+      }
+
+      /* 多环境路由概览卡与环境专属配置区 */
+      .t3ca-route-card {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 7px 9px;
+        border-radius: 9px;
+        border: 1px solid var(--border, rgba(128,128,128,0.24));
+        background: color-mix(in srgb, var(--foreground, #888) 3%, var(--background, transparent));
+        font-size: 11px;
+      }
+      .t3ca-route-card[data-ok="false"] {
+        border-color: color-mix(in srgb, var(--t3ca-red) 35%, var(--border, #888));
+        background: color-mix(in srgb, var(--t3ca-red) 6%, var(--background, transparent));
+      }
+      .t3ca-route-flow {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        min-width: 0;
+        flex: 1;
+        overflow: hidden;
+      }
+      .t3ca-route-node {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        color: var(--muted-foreground, #888);
+      }
+      .t3ca-route-node.exec {
+        color: var(--foreground, inherit);
+        font-weight: 600;
+      }
+      .t3ca-route-arrow {
+        color: var(--muted-foreground, #888);
+        opacity: 0.7;
+        flex-shrink: 0;
+      }
+      .t3ca-route-tag {
+        flex-shrink: 0;
+        font-size: 10px;
+        font-weight: 600;
+        padding: 1px 6px;
+        border-radius: 99px;
+        background: color-mix(in srgb, var(--t3ca-purple) 14%, transparent);
+        color: var(--t3ca-purple);
+      }
+      .t3ca-route-tag[data-tone="error"] {
+        background: color-mix(in srgb, var(--t3ca-red) 14%, transparent);
+        color: var(--t3ca-red);
+      }
+      .t3ca-route-tag[data-tone="ok"] {
+        background: color-mix(in srgb, var(--t3ca-emerald) 14%, transparent);
+        color: var(--t3ca-emerald);
+      }
+      .t3ca-env-list {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        margin-top: 2px;
+      }
+      .t3ca-env-item {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        width: 100%;
+        padding: 6px 8px;
+        border-radius: 8px;
+        border: 1px solid var(--border, rgba(128,128,128,0.24));
+        background: var(--background, transparent);
+        color: var(--foreground, inherit);
+        font-size: 11px;
+        text-align: left;
+        cursor: pointer;
+        transition: border-color 120ms ease, background-color 120ms ease;
+      }
+      .t3ca-env-item:hover {
+        background: color-mix(in srgb, var(--foreground, #888) 5%, var(--background, transparent));
+      }
+      .t3ca-env-item[data-active="true"] {
+        border-color: color-mix(in srgb, var(--t3ca-purple) 55%, transparent);
+        background: color-mix(in srgb, var(--t3ca-purple) 10%, var(--background, transparent));
+      }
+      .t3ca-env-item[data-online="false"] {
+        opacity: 0.72;
+      }
+      .t3ca-env-item-left {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+        flex: 1;
+      }
+      .t3ca-env-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 99px;
+        flex-shrink: 0;
+        background: var(--t3ca-emerald);
+      }
+      .t3ca-env-dot[data-state="offline"] {
+        background: var(--t3ca-red);
+      }
+      .t3ca-env-dot[data-state="connecting"] {
+        background: var(--t3ca-amber);
+      }
+      .t3ca-env-name {
+        font-weight: 500;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .t3ca-env-chip {
+        font-size: 9px;
+        font-weight: 600;
+        padding: 1px 5px;
+        border-radius: 4px;
+        background: color-mix(in srgb, var(--foreground, #888) 9%, transparent);
+        color: var(--muted-foreground, #888);
+        flex-shrink: 0;
+      }
+      .t3ca-env-chip.session {
+        background: color-mix(in srgb, var(--t3ca-blue) 14%, transparent);
+        color: var(--t3ca-blue);
+      }
+      .t3ca-env-meta {
+        font-size: 10px;
+        color: var(--muted-foreground, #888);
+        white-space: nowrap;
+        flex-shrink: 0;
+      }
+      .t3ca-env-panel {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        padding: 9px 10px;
+        border-radius: 10px;
+        border: 1px solid var(--border, rgba(128,128,128,0.24));
+        background: color-mix(in srgb, var(--foreground, #888) 2%, var(--background, transparent));
+      }
+      .t3ca-env-panel-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        padding-bottom: 6px;
+        border-bottom: 1px dashed color-mix(in srgb, var(--border, #888) 65%, transparent);
+      }
+      .t3ca-env-panel-title {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--foreground, inherit);
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .t3ca-link-btn {
+        border: none;
+        background: transparent;
+        color: var(--t3ca-purple);
+        font-size: 10px;
+        font-weight: 500;
+        padding: 1px 4px;
+        border-radius: 4px;
+        cursor: pointer;
+        flex-shrink: 0;
+      }
+      .t3ca-link-btn:hover {
+        background: color-mix(in srgb, var(--t3ca-purple) 12%, transparent);
+      }
+      .t3ca-select[data-invalid="true"] {
+        border-color: color-mix(in srgb, var(--t3ca-amber) 65%, var(--border, #888));
+      }
+      .t3ca-pop-footer-left {
+        display: flex;
+        flex-direction: column;
+        gap: 1px;
+        min-width: 0;
+        flex: 1;
+      }
+      .t3ca-pop-footer-sub {
+        font-size: 10px;
+        color: var(--muted-foreground, #888);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .t3ca-pop-footer-diag {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        font-size: 10px;
+        color: var(--muted-foreground, #888);
+        min-width: 0;
+      }
+      .t3ca-pop-footer-diag-text {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        min-width: 0;
+      }
+      .t3ca-pop-footer-diag::before {
+        content: "";
+        width: 5px;
+        height: 5px;
+        border-radius: 99px;
+        flex-shrink: 0;
+        background: var(--muted-foreground, #888);
+      }
+      .t3ca-pop-footer-diag[data-tone="ok"] {
+        color: var(--t3ca-emerald);
+      }
+      .t3ca-pop-footer-diag[data-tone="ok"]::before {
+        background: var(--t3ca-emerald);
+      }
+      .t3ca-pop-footer-diag[data-tone="running"] {
+        color: var(--t3ca-blue);
+      }
+      .t3ca-pop-footer-diag[data-tone="running"]::before {
+        background: var(--t3ca-blue);
+      }
+      .t3ca-pop-footer-diag[data-tone="warn"] {
+        color: var(--t3ca-amber);
+      }
+      .t3ca-pop-footer-diag[data-tone="warn"]::before {
+        background: var(--t3ca-amber);
+      }
+      .t3ca-pop-footer-diag[data-tone="error"] {
+        color: var(--t3ca-red);
+      }
+      .t3ca-pop-footer-diag[data-tone="error"]::before {
+        background: var(--t3ca-red);
       }
 
       /* 零阻尼连续跟手拖拽模型强度滑块 */
@@ -1470,11 +2328,13 @@
     return false;
   }
 
-  function findEditorGridHost(editor) {
+  function findEditorGridHost(editor, surface = null) {
     if (!editor) return null;
     const grid = editor.closest?.(".grid");
-    if (grid) return grid;
-    return editor.parentElement?.parentElement || editor.parentElement || null;
+    if (grid && (!surface || surface.contains(grid))) return grid;
+    const p2 = editor.parentElement?.parentElement;
+    if (p2 && (!surface || surface.contains(p2))) return p2;
+    return editor.parentElement || null;
   }
 
   function measureEditorTailOffset(editor, host) {
@@ -1523,12 +2383,16 @@
       if (!tailRect || (tailRect.width === 0 && tailRect.height === 0 && tailRect.top === 0 && tailRect.left === 0)) {
         return null;
       }
+      // Never show inline continuation when cursor is mid-draft (avoids overlapping trailing text)
+      if (!isCursorAtEnd(editor)) {
+        return { visible: false };
+      }
       // Hide continuation if caret scrolled outside visible editor box
       if (tailRect.bottom < editorRect.top - 2 || tailRect.top > editorRect.bottom + 2) {
         return { visible: false };
       }
       const remaining = hostRect.right - tailRect.right - 8;
-      if (remaining >= 64) {
+      if (remaining >= 48) {
         return {
           visible: true,
           left: Math.max(0, tailRect.right - hostRect.left),
@@ -1536,19 +2400,15 @@
           maxWidth: remaining,
         };
       }
-      // Not enough horizontal space left on this line: place cleanly at start of next line inside editor
-      return {
-        visible: true,
-        left: 0,
-        top: Math.max(0, tailRect.bottom - hostRect.top),
-        maxWidth: Math.max(80, hostRect.width - 8),
-      };
+      // Not enough horizontal space on the current line: hide instead of forcing an overlay onto the next line
+      // where the editor has no blank line and would collide with text or toolbar chrome.
+      return { visible: false };
     } catch {
       return null;
     }
   }
 
-  function getLatestAssistantTurnKey(surface, href = location.href) {
+  function getLatestAssistantInfo(surface) {
     if (!surface) return null;
     const scope =
       surface.closest?.("[data-side-chat-pane]") ||
@@ -1568,9 +2428,7 @@
     }
     if (!lastNode || lastNode.role !== "assistant") return null;
 
-    const bodyEl =
-      lastNode.el.querySelector?.("[data-assistant-citation-source]") ||
-      lastNode.el;
+    const bodyEl = lastNode.el.querySelector?.("[data-assistant-citation-source]") || lastNode.el;
     const text = stripCodeAndToolNoise(bodyEl.innerText || bodyEl.textContent || "");
     if (!text) return null;
 
@@ -1578,14 +2436,44 @@
       lastNode.el.getAttribute?.("data-message-id") ||
       lastNode.el.getAttribute?.("data-timeline-row-id") ||
       "";
-    // When a stable message/row ID exists, key strictly by href + msgId so cosmetic UI mutations
-    // (copy button text, collapsed thinking blocks, Mermaid render) never re-trigger auto-prediction.
-    if (msgId) {
-      return `${href}::id:${msgId}`;
+    return { msgId, text };
+  }
+
+  function isAssistantDomAlignedWithRun(surface, latestRun) {
+    const info = getLatestAssistantInfo(surface);
+    if (!info) return false;
+    const expectedId = latestRun?.assistantMessageId;
+    if (expectedId && info.msgId && info.msgId !== expectedId) {
+      return false;
     }
-    const head = text.slice(0, 48);
-    const tail = text.slice(-48);
-    return `${href}::txt:${text.length}::${head}::${tail}`;
+    return true;
+  }
+
+  // Ensures a newly completed run's assistant message DOM has actually mounted before auto-predicting.
+  // In T3 0.1.18, latestRun.assistantMessageId is always null, so comparing against the pre-run baselineTurnKey
+  // prevents prematurely consuming pendingTurnEnd on the previous turn's DOM!
+  function isNewAssistantTurnReady({ turnKey, baselineTurnKey = null, latestRun = null, surface = null } = {}) {
+    if (surface && latestRun && !isAssistantDomAlignedWithRun(surface, latestRun)) {
+      return false;
+    }
+    if (!turnKey) return false;
+    if (baselineTurnKey !== null && baselineTurnKey !== "" && turnKey === baselineTurnKey) {
+      return false;
+    }
+    return true;
+  }
+
+  function getLatestAssistantTurnKey(surface, href = location.href) {
+    const info = getLatestAssistantInfo(surface);
+    if (!info) return null;
+    const ctx = resolveSurfaceThreadContext(surface, href);
+    const scopePrefix = ctx.threadKey || String(href || "");
+    if (info.msgId) {
+      return `${scopePrefix}::id:${info.msgId}`;
+    }
+    const head = info.text.slice(0, 48);
+    const tail = info.text.slice(-48);
+    return `${scopePrefix}::txt:${info.text.length}::${head}::${tail}`;
   }
 
   function shouldAutoPredictNextTurn({
@@ -1594,11 +2482,13 @@
     isGenerating,
     isBusy,
     hasNativeSuggestion = false,
+    isErrorOrAborted = false,
     requireFreshTurnEnd = false,
     hasFreshTurnEnd = true,
     editor,
     turnKey,
     predictedKeys,
+    silencedKeys,
     dismissedKeys,
     cachedPredictions,
     failedCooldowns,
@@ -1609,10 +2499,12 @@
     if (visibilityState === "hidden") return false;
     if (isGenerating || isBusy) return false;
     if (hasNativeSuggestion) return false;
+    if (isErrorOrAborted) return false;
     if (requireFreshTurnEnd && !hasFreshTurnEnd) return false;
     if (!editor || !isEditorEmpty(editor)) return false;
     if (!turnKey) return false;
     if (predictedKeys?.has?.(turnKey)) return false;
+    if (silencedKeys?.has?.(turnKey)) return false;
     if (dismissedKeys?.has?.(turnKey)) return false;
     if (cachedPredictions?.has?.(turnKey)) return false;
     const failedAt = failedCooldowns?.get?.(turnKey);
@@ -1629,9 +2521,53 @@
     return true;
   }
 
+  function collectEditableDomText(root) {
+    if (!root) return "";
+    // Fast path for lightweight mocks without childNodes/children arrays
+    const childList = Array.isArray(root.childNodes)
+      ? root.childNodes
+      : root.childNodes && typeof root.childNodes.length === "number"
+        ? Array.from(root.childNodes)
+        : Array.isArray(root.children)
+          ? root.children
+          : null;
+    if (!childList || childList.length === 0) {
+      if (root.nodeType === 1) {
+        if (
+          root.getAttribute?.("contenteditable") === "false" ||
+          root.getAttribute?.("data-t3ca-inline-ghost") === "true" ||
+          /\b(?:ProseMirror-widget|text-placeholder)\b/.test(String(root.className || ""))
+        ) {
+          return "";
+        }
+      }
+      return String(root.textContent || "");
+    }
+    let out = "";
+    for (const node of childList) {
+      if (!node) continue;
+      if (node.nodeType === 3) {
+        out += String(node.nodeValue ?? node.textContent ?? "");
+        continue;
+      }
+      if (node.nodeType === 1) {
+        if (
+          node.getAttribute?.("contenteditable") === "false" ||
+          node.getAttribute?.("data-t3ca-inline-ghost") === "true" ||
+          /\b(?:ProseMirror-widget|text-placeholder)\b/.test(String(node.className || ""))
+        ) {
+          continue;
+        }
+        out += collectEditableDomText(node);
+      }
+    }
+    return out;
+  }
+
   function isEditorEmpty(editor) {
     if (!editor) return true;
     const view = getProseMirrorView(editor);
+    if (view?.composing === true) return false;
     if (view?.state?.doc) {
       const doc = view.state.doc;
       if (doc.textContent.replace(/\u200B/g, "").trim().length > 0) return false;
@@ -1642,9 +2578,13 @@
           return false;
         }
       });
-      return !hasAtom;
+      if (hasAtom) return false;
+      // Catch IME pre-edit composition text inside editable ProseMirror DOM while ignoring non-editable widgets/placeholders
+      const editableRoot = view.dom || editor;
+      const domFallback = collectEditableDomText(editableRoot).replace(/\u200B/g, "").trim();
+      return domFallback.length === 0;
     }
-    return (editor.innerText || editor.textContent || "").replace(/\u200B/g, "").trim().length === 0;
+    return collectEditableDomText(editor).replace(/\u200B/g, "").trim().length === 0;
   }
 
   function trySetSelectionAtEnd(tr, selectionCtor) {
@@ -1959,11 +2899,283 @@
     return false;
   }
 
-  // Return BOTH available providers and enabled-but-restricted providers so users are never left confused
-  function getProviderInventory() {
+  function getEnvironmentInventory() {
+    const bridge = getBridge();
+    if (typeof bridge?.listEnvironments === "function") {
+      try {
+        const list = bridge.listEnvironments();
+        if (Array.isArray(list) && list.length > 0) return list;
+      } catch {
+        // fallback below
+      }
+    }
+    const fallback = bridge?.getEnvTarget?.();
+    if (fallback?.environmentId) {
+      return [
+        {
+          environmentId: fallback.environmentId,
+          label: "当前环境",
+          isLocal: true,
+          connectionPhase: fallback.prepared ? "connected" : "unknown",
+          connectionError: null,
+          hasPrepared: Boolean(fallback.prepared),
+          providerCount: Array.isArray(bridge?.getProviders?.(fallback.environmentId))
+            ? bridge.getProviders(fallback.environmentId).length
+            : 0,
+        },
+      ];
+    }
+    return [];
+  }
+
+  function isEnvironmentOnline(env) {
+    return Boolean(
+      env &&
+        env.hasPrepared &&
+        env.connectionPhase !== "disconnected" &&
+        env.connectionPhase !== "unsupported" &&
+        env.connectionPhase !== "error",
+    );
+  }
+
+  function formatEnvLabel(env) {
+    if (!env) return "未知环境";
+    const raw = String(env.label || "").trim();
+    if (env.isLocal) {
+      if (!raw || /^(?:本机|local|this\s+(?:mac|pc|machine|computer))$/i.test(raw)) {
+        return "本机";
+      }
+      if (raw.includes("本机")) return raw;
+      return `${raw}（本机）`;
+    }
+    return raw || env.environmentId || "远程环境";
+  }
+
+  function resolveExecutionEnvironment({
+    sessionEnvId = "",
+    execEnvMode = settings.execEnvMode || "local_first",
+    execSpecificEnvId = settings.execSpecificEnvId || "",
+    environments = getEnvironmentInventory(),
+    localEnvId = getBridge()?.getLocalEnvironmentId?.() || "",
+    fallbackTarget = getBridge()?.getEnvTarget?.() || null,
+  } = {}) {
+    const byId = new Map(environments.map((e) => [e.environmentId, e]));
+    const localEnv =
+      (localEnvId && byId.get(localEnvId)) || environments.find((e) => e.isLocal) || null;
+    const localReady = isEnvironmentOnline(localEnv);
+
+    const buildResult = (envId, modeLabel) => {
+      const env = byId.get(envId) || null;
+      const label = env ? formatEnvLabel(env) : envId || "当前环境";
+      const phase =
+        env?.connectionPhase ||
+        (fallbackTarget?.environmentId === envId && fallbackTarget?.prepared ? "connected" : "unknown");
+      const hasPrepared = env
+        ? Boolean(env.hasPrepared)
+        : Boolean(fallbackTarget?.environmentId === envId && fallbackTarget?.prepared);
+      if (!hasPrepared || phase === "disconnected" || phase === "unsupported" || phase === "error") {
+        const phaseHint =
+          phase === "connecting"
+            ? "正在重连中"
+            : phase === "unsupported"
+              ? "不支持此操作"
+              : phase === "error"
+                ? "连接异常"
+                : "未连接或缺少操作权限";
+        return {
+          ok: false,
+          environmentId: envId,
+          label,
+          modeLabel,
+          isLocal: Boolean(env?.isLocal),
+          connectionPhase: phase,
+          canSwitchToLocal: Boolean(!env?.isLocal && localReady),
+          error: `执行环境「${label}」${phaseHint}${env?.connectionError ? `（${env.connectionError}）` : ""}。`,
+        };
+      }
+      return {
+        ok: true,
+        environmentId: envId,
+        label,
+        modeLabel,
+        isLocal: Boolean(env?.isLocal),
+        connectionPhase: phase,
+        canSwitchToLocal: false,
+        error: "",
+      };
+    };
+
+    if (execEnvMode === "specific") {
+      if (!execSpecificEnvId) {
+        return {
+          ok: false,
+          environmentId: "",
+          label: "未指定环境",
+          modeLabel: "指定机器",
+          isLocal: false,
+          connectionPhase: "unknown",
+          canSwitchToLocal: localReady,
+          error: "尚未指定执行环境，请在设置中选择一台已连接的机器。",
+        };
+      }
+      if (!byId.has(execSpecificEnvId) && fallbackTarget?.environmentId !== execSpecificEnvId) {
+        return {
+          ok: false,
+          environmentId: execSpecificEnvId,
+          label: execSpecificEnvId,
+          modeLabel: "指定机器",
+          isLocal: false,
+          connectionPhase: "disconnected",
+          canSwitchToLocal: localReady,
+          error: `指定执行环境「${execSpecificEnvId}」当前未在线，请检查连接或切回本机执行。`,
+        };
+      }
+      return buildResult(execSpecificEnvId, "指定机器");
+    }
+
+    if (execEnvMode === "follow_session") {
+      const targetId = sessionEnvId || fallbackTarget?.environmentId || localEnv?.environmentId || "";
+      if (!targetId) {
+        return {
+          ok: false,
+          environmentId: "",
+          label: "未检测到会话环境",
+          modeLabel: "跟随会话",
+          isLocal: false,
+          connectionPhase: "unknown",
+          canSwitchToLocal: localReady,
+          error: "未检测到当前会话归属的环境，请先打开一个项目会话。",
+        };
+      }
+      return buildResult(targetId, "跟随会话");
+    }
+
+    // Default: "local_first" — prefer local desktop environment so remote read-only / restricted / high-latency servers never block composer assist
+    if (localEnv) {
+      return buildResult(localEnv.environmentId, "本机优先");
+    }
+    const fallbackId = sessionEnvId || fallbackTarget?.environmentId || environments[0]?.environmentId || "";
+    if (!fallbackId) {
+      return {
+        ok: false,
+        environmentId: "",
+        label: "等待环境",
+        modeLabel: "本机优先",
+        isLocal: false,
+        connectionPhase: "unknown",
+        canSwitchToLocal: false,
+        error: "未检测到活跃环境，请先打开一个项目会话。",
+      };
+    }
+    return buildResult(fallbackId, "当前环境");
+  }
+
+  const DEFAULT_ENV_MODEL_PREFS = {
+    modelMode: "follow",
+    specificInstanceId: "",
+    specificModel: "",
+    effortMode: "default",
+    effortOptionId: "",
+    effortValue: "",
+    predictModelMode: "same_low",
+    predictSpecificInstanceId: "",
+    predictSpecificModel: "",
+  };
+
+  function getTopLevelLegacyPrefs() {
+    return {
+      modelMode: settings.modelMode || "follow",
+      specificInstanceId: settings.specificInstanceId || "",
+      specificModel: settings.specificModel || "",
+      effortMode: settings.effortMode || "default",
+      effortOptionId: settings.effortOptionId || "",
+      effortValue: settings.effortValue || "",
+      predictModelMode: settings.predictModelMode || "same_low",
+      predictSpecificInstanceId: settings.predictSpecificInstanceId || "",
+      predictSpecificModel: settings.predictSpecificModel || "",
+    };
+  }
+
+  function hasCustomEnvPrefs(execEnvId) {
+    if (!execEnvId) return false;
+    const eff = getEffectiveModelPrefs(execEnvId);
+    return (
+      (eff.modelMode && eff.modelMode !== "follow") ||
+      (eff.effortMode && eff.effortMode !== "default") ||
+      (eff.predictModelMode && eff.predictModelMode !== "same_low")
+    );
+  }
+
+  // Every environment strictly owns its own enhance model, effort, and predict model preferences in modelPrefsByEnv[envId],
+  // regardless of execEnvMode (local_first / follow_session / specific), eliminating cross-machine overwrites.
+  function getEffectiveModelPrefs(execEnvId) {
+    const byEnv =
+      settings.modelPrefsByEnv && typeof settings.modelPrefsByEnv === "object" ? settings.modelPrefsByEnv : {};
+    if (execEnvId && byEnv[execEnvId] && typeof byEnv[execEnvId] === "object") {
+      return {
+        ...DEFAULT_ENV_MODEL_PREFS,
+        ...byEnv[execEnvId],
+      };
+    }
+    const envs = getEnvironmentInventory();
+    const localEnvId = getBridge()?.getLocalEnvironmentId?.() || "";
+    const envMeta = execEnvId ? envs.find((e) => e.environmentId === execEnvId) : null;
+    const isKnownRemote = Boolean(
+      execEnvId && ((localEnvId && execEnvId !== localEnvId) || (envMeta && envMeta.isLocal === false)),
+    );
+    // Remote environments without their own entry MUST NEVER inherit legacy top-level (local) model preferences.
+    if (isKnownRemote) {
+      return { ...DEFAULT_ENV_MODEL_PREFS };
+    }
+    if (!execEnvId || (localEnvId && execEnvId === localEnvId) || Object.keys(byEnv).length === 0) {
+      return getTopLevelLegacyPrefs();
+    }
+    return { ...DEFAULT_ENV_MODEL_PREFS };
+  }
+
+  function updateEffectiveModelPrefs(execEnvId, patch) {
+    if (execEnvId) {
+      const prevMap =
+        settings.modelPrefsByEnv && typeof settings.modelPrefsByEnv === "object" ? settings.modelPrefsByEnv : {};
+      const prevEnvPrefs = getEffectiveModelPrefs(execEnvId);
+      const nextEnvPrefs = { ...prevEnvPrefs, ...patch };
+      const localEnvId = getBridge()?.getLocalEnvironmentId?.() || "";
+      const isLocalTarget = !localEnvId || execEnvId === localEnvId;
+      settings = {
+        ...settings,
+        ...(isLocalTarget ? patch : {}),
+        modelPrefsByEnv: {
+          ...prevMap,
+          [execEnvId]: nextEnvPrefs,
+        },
+      };
+      return;
+    }
+    settings = { ...settings, ...patch };
+  }
+
+  function resetEnvModelPrefs(execEnvId) {
+    const nextMap =
+      settings.modelPrefsByEnv && typeof settings.modelPrefsByEnv === "object"
+        ? { ...settings.modelPrefsByEnv }
+        : {};
+    if (execEnvId) {
+      nextMap[execEnvId] = { ...DEFAULT_ENV_MODEL_PREFS };
+    }
+    const localEnvId = getBridge()?.getLocalEnvironmentId?.() || "";
+    const isLocalTarget = !execEnvId || !localEnvId || execEnvId === localEnvId;
+    settings = {
+      ...settings,
+      ...(isLocalTarget ? { ...DEFAULT_ENV_MODEL_PREFS } : {}),
+      modelPrefsByEnv: nextMap,
+    };
+  }
+
+  // Return BOTH available providers and enabled-but-restricted providers for a specific environment
+  function getProviderInventory(envId) {
     const bridge = getBridge();
     if (!bridge?.getProviders) return { availableGroups: [], restrictedProviders: [] };
-    const providers = bridge.getProviders() || [];
+    const providers = bridge.getProviders(envId) || [];
     const availableGroups = [];
     const restrictedProviders = [];
 
@@ -2009,60 +3221,103 @@
     return { availableGroups, restrictedProviders };
   }
 
-  function detectComposerModelSelection(surface) {
+  function stripPickerEffortSuffix(rawLabel) {
+    // T3 composer picker labels may append reasoning/effort pills like "GPT-5 Mini · Low" or "Claude Sonnet (High)"
+    return String(rawLabel || "")
+      .replace(/\s*[·•|/]\s*(?:default|minimal|min|low|medium|med|high|xhigh|extra\s*high|fast|off|on|默认|低|中|高).*$/i, "")
+      .replace(/\s*\((?:default|minimal|min|low|medium|med|high|xhigh|extra\s*high|fast|默认|低|中|高)\)\s*$/i, "")
+      .trim()
+      .toLowerCase();
+  }
+
+  function detectComposerModelSelection(surface, envId, { crossEnv = false } = {}) {
     const pickerLabelEl =
-      surface.querySelector('[data-chat-provider-model-picker-label="true"]') ||
-      surface.querySelector("[data-chat-provider-model-picker]");
-    const labelText = (pickerLabelEl?.textContent || "").trim().toLowerCase();
+      surface?.querySelector?.('[data-chat-provider-model-picker-label="true"]') ||
+      surface?.querySelector?.("[data-chat-provider-model-picker]");
+    const rawLabel = (pickerLabelEl?.textContent || "").trim();
+    const labelText = rawLabel.toLowerCase();
+    const baseLabelText = stripPickerEffortSuffix(rawLabel);
     if (!labelText) return null;
 
-    const { availableGroups, restrictedProviders } = getProviderInventory();
+    const { availableGroups, restrictedProviders } = getProviderInventory(envId);
+    const allEntries = [];
     for (const g of availableGroups) {
       for (const m of g.models) {
-        const n = m.name.toLowerCase();
-        const s = m.model.toLowerCase();
-        if (labelText === n || labelText === s) {
-          return { instanceId: m.instanceId, model: m.model, display: `${g.label} / ${m.name}`, restricted: false };
-        }
-      }
-    }
-    for (const g of availableGroups) {
-      for (const m of g.models) {
-        const n = m.name.toLowerCase();
-        const s = m.model.toLowerCase();
-        if (labelText.includes(n) || labelText.includes(s)) {
-          return { instanceId: m.instanceId, model: m.model, display: `${g.label} / ${m.name}`, restricted: false };
-        }
+        allEntries.push({
+          instanceId: m.instanceId,
+          model: m.model,
+          nameLower: m.name.toLowerCase(),
+          slugLower: m.model.toLowerCase(),
+          display: `${g.label} / ${m.name}`,
+          restricted: false,
+          reason: "",
+        });
       }
     }
     for (const r of restrictedProviders) {
       for (const m of r.models) {
-        const n = m.name.toLowerCase();
-        const s = m.model.toLowerCase();
-        if (labelText === n || labelText === s || labelText.includes(n) || labelText.includes(s)) {
-          return {
-            instanceId: m.instanceId,
-            model: m.model,
-            display: `${r.label} / ${m.name}`,
-            restricted: true,
-            reason: r.reason,
-          };
+        allEntries.push({
+          instanceId: m.instanceId,
+          model: m.model,
+          nameLower: m.name.toLowerCase(),
+          slugLower: m.model.toLowerCase(),
+          display: `${r.label} / ${m.name}`,
+          restricted: true,
+          reason: r.reason,
+        });
+      }
+    }
+
+    const toHit = (e) =>
+      e.restricted
+        ? { instanceId: e.instanceId, model: e.model, display: e.display, restricted: true, reason: e.reason }
+        : { instanceId: e.instanceId, model: e.model, display: e.display, restricted: false };
+
+    // Pass 1: Exact match across BOTH available and restricted (available preferred on tie, never hijacked by substring)
+    for (const candidateLabel of [labelText, baseLabelText]) {
+      if (!candidateLabel) continue;
+      for (const e of allEntries) {
+        if (!e.restricted && (candidateLabel === e.nameLower || candidateLabel === e.slugLower)) {
+          return toHit(e);
         }
+      }
+      for (const e of allEntries) {
+        if (e.restricted && (candidateLabel === e.nameLower || candidateLabel === e.slugLower)) {
+          return toHit(e);
+        }
+      }
+    }
+
+    // In cross-env mode, require exact match (after stripping effort suffix) so "GPT-5 Mini" NEVER mis-matches "GPT-5"
+    if (crossEnv) return null;
+
+    // Pass 2 (same-env fallback): longest word-boundary match first so "GPT-5 Mini" beats "GPT-5"
+    const sortedByLen = [...allEntries].sort(
+      (a, b) => Math.max(b.nameLower.length, b.slugLower.length) - Math.max(a.nameLower.length, a.slugLower.length),
+    );
+    const matchesBoundary = (haystack, needle) => {
+      if (!needle || needle.length < 2) return false;
+      const re = new RegExp(`(?<![a-z0-9-])${escapeRegExp(needle)}(?![a-z0-9-])`, "i");
+      return re.test(haystack);
+    };
+    for (const e of sortedByLen) {
+      if (matchesBoundary(baseLabelText || labelText, e.nameLower) || matchesBoundary(baseLabelText || labelText, e.slugLower)) {
+        return toHit(e);
       }
     }
     return null;
   }
 
-  function findProviderByInstanceId(instanceId) {
+  function findProviderByInstanceId(instanceId, envId) {
     const bridge = getBridge();
-    const providers = bridge?.getProviders?.() || [];
+    const providers = bridge?.getProviders?.(envId) || [];
     return providers.find((p) => (p?.instanceId || p?.provider || p?.id) === instanceId) || null;
   }
 
-  function getEffortDescriptorForModel(instanceId, modelSlug) {
+  function getEffortDescriptorForModel(instanceId, modelSlug, envId) {
     const bridge = getBridge();
     if (!bridge?.describeModelOptions || !instanceId || !modelSlug) return null;
-    const provider = findProviderByInstanceId(instanceId);
+    const provider = findProviderByInstanceId(instanceId, envId);
     if (!provider) return null;
     const driverKind = provider.driverKind || provider.driver || provider.provider || instanceId;
     const models = Array.isArray(provider.models) ? provider.models : [];
@@ -2135,33 +3390,48 @@
     return steps;
   }
 
-  function resolveEffortOptionsForModel(instanceId, modelSlug) {
-    const desc = getEffortDescriptorForModel(instanceId, modelSlug);
+  function pickLowestEffortOption(desc) {
     if (!desc) return { options: undefined, effortLabel: "", descriptor: null };
+    if (desc.type === "boolean") {
+      return {
+        options: [{ id: desc.optionId, value: false }],
+        effortLabel: "关闭思考（极速）",
+        descriptor: desc,
+      };
+    }
+    const priority = ["minimal", "low", "none", "fast", "medium"];
+    const picked =
+      priority.map((id) => desc.choices.find((c) => c.value.toLowerCase() === id)).find(Boolean) ||
+      desc.choices[0];
+    if (picked) {
+      return {
+        options: [{ id: desc.optionId, value: picked.value }],
+        effortLabel: `${picked.label}（自动低档）`,
+        descriptor: desc,
+      };
+    }
+    return { options: undefined, effortLabel: "模型默认", descriptor: desc };
+  }
 
-    if (settings.effortMode === "prefer_low") {
-      if (desc.type === "boolean") {
+  function resolveEffortOptionsForModel(instanceId, modelSlug, { envId, forceLowest = false, prefs = null } = {}) {
+    const desc = getEffortDescriptorForModel(instanceId, modelSlug, envId);
+    if (!desc) return { options: undefined, effortLabel: "", descriptor: null };
+    const effPrefs = prefs || getEffectiveModelPrefs(envId);
+
+    if (forceLowest || effPrefs.effortMode === "prefer_low") {
+      const low = pickLowestEffortOption(desc);
+      if (low.options !== undefined) {
         return {
-          options: [{ id: desc.optionId, value: false }],
-          effortLabel: "关闭思考（更快）",
-          descriptor: desc,
-        };
-      }
-      const priority = ["low", "minimal", "none", "fast", "medium"];
-      const picked =
-        priority.map((id) => desc.choices.find((c) => c.value.toLowerCase() === id)).find(Boolean) ||
-        desc.choices[0];
-      if (picked) {
-        return {
-          options: [{ id: desc.optionId, value: picked.value }],
-          effortLabel: `${picked.label}（优先低）`,
-          descriptor: desc,
+          ...low,
+          effortLabel: forceLowest
+            ? low.effortLabel
+            : low.effortLabel.replace("自动低档", "优先低").replace("极速", "更快"),
         };
       }
     }
 
-    if (settings.effortMode === "specific" && settings.effortValue) {
-      const matched = desc.choices.find((c) => c.value === settings.effortValue);
+    if (effPrefs.effortMode === "specific" && effPrefs.effortValue) {
+      const matched = desc.choices.find((c) => c.value === effPrefs.effortValue);
       if (matched) {
         const val = desc.type === "boolean" ? matched.value === "true" : matched.value;
         return {
@@ -2175,47 +3445,185 @@
     return { options: undefined, effortLabel: "模型默认", descriptor: desc };
   }
 
-  function resolveDesiredModelSelection(surface) {
+  // Per-environment baseline snapshot so low-effort predictions NEVER corrupt each environment's t3_default enhance baseline
+  const baselineT3CleanupSelectionByEnv = new Map();
+  function captureBaselineT3Selection(envId, envSettings) {
+    const key = envId || "__default__";
+    if (baselineT3CleanupSelectionByEnv.has(key)) {
+      return baselineT3CleanupSelectionByEnv.get(key);
+    }
+    const cur = envSettings?.speechPostProcessingModelSelection || envSettings?.textGenerationModelSelection;
+    if (cur?.instanceId && cur?.model) {
+      const snap = {
+        instanceId: cur.instanceId,
+        model: cur.model,
+        ...(Array.isArray(cur.options) && cur.options.length > 0
+          ? { options: cur.options.map((o) => ({ id: o.id, value: o.value })) }
+          : {}),
+      };
+      baselineT3CleanupSelectionByEnv.set(key, snap);
+      return snap;
+    }
+    return null;
+  }
+
+  function isModelAvailableInGroups(availableGroups, instanceId, modelSlug) {
+    return availableGroups.some(
+      (g) => g.instanceId === instanceId && g.models.some((m) => m.model === modelSlug),
+    );
+  }
+
+  function resolveDesiredModelSelection(surface, { purpose = "enhance", execEnvId = "" } = {}) {
     const bridge = getBridge();
-    const envSettings = bridge?.getSettings?.();
-    const { availableGroups } = getProviderInventory();
+    const ctx = surface ? resolveSurfaceThreadContext(surface, location.href) : { environmentId: "" };
+    const envs = getEnvironmentInventory();
+    const envById = new Map(envs.map((e) => [e.environmentId, e]));
+    const sessionEnvId = ctx.environmentId || "";
+    const sessionEnvLabel = sessionEnvId
+      ? formatEnvLabel(envById.get(sessionEnvId) || { environmentId: sessionEnvId, isLocal: false })
+      : "";
+
+    const envRoute = execEnvId
+      ? resolveExecutionEnvironment({
+          sessionEnvId,
+          execEnvMode: "specific",
+          execSpecificEnvId: execEnvId,
+          environments: envs,
+        })
+      : resolveExecutionEnvironment({ sessionEnvId, environments: envs });
+
+    const isCrossEnv = Boolean(sessionEnvId && envRoute.environmentId && sessionEnvId !== envRoute.environmentId);
+
+    if (!envRoute.ok) {
+      return {
+        selection: null,
+        targetModel: null,
+        descriptor: null,
+        execEnvId: envRoute.environmentId,
+        execEnvLabel: envRoute.label,
+        sessionEnvId,
+        sessionEnvLabel,
+        isCrossEnv,
+        isLocal: Boolean(envRoute.isLocal),
+        canSwitchToLocal: envRoute.canSwitchToLocal,
+        blockedReason: envRoute.error,
+        fallbackNote: "",
+        label: envRoute.label,
+      };
+    }
+
+    const targetEnvId = envRoute.environmentId;
+    const envSettings = bridge?.getSettings?.(targetEnvId);
+    const baseline = captureBaselineT3Selection(targetEnvId, envSettings);
+    const { availableGroups, restrictedProviders } = getProviderInventory(targetEnvId);
+    const hasNoInventoryYet = availableGroups.length === 0 && restrictedProviders.length === 0;
+    const prefs = getEffectiveModelPrefs(targetEnvId);
+    const isPredict = purpose === "predict";
+    const predictMode = prefs.predictModelMode || "same_low";
+    const forceLowest = isPredict && (predictMode === "same_low" || predictMode === "specific");
+    let predictFallbackNote = "";
+
+    const findDisplayName = (instId, modSlug) => {
+      for (const g of availableGroups) {
+        if (g.instanceId !== instId) continue;
+        const m = g.models.find((x) => x.model === modSlug);
+        if (m) return `${g.label} / ${m.name}`;
+      }
+      return `${instId} / ${modSlug}`;
+    };
+
+    if (isPredict && predictMode === "specific" && prefs.predictSpecificInstanceId && prefs.predictSpecificModel) {
+      const inst = prefs.predictSpecificInstanceId;
+      const mod = prefs.predictSpecificModel;
+      if (hasNoInventoryYet || isModelAvailableInGroups(availableGroups, inst, mod)) {
+        const effort = resolveEffortOptionsForModel(inst, mod, { envId: targetEnvId, forceLowest: true, prefs });
+        return {
+          selection: {
+            instanceId: inst,
+            model: mod,
+            ...(effort.options ? { options: effort.options } : {}),
+          },
+          targetModel: { instanceId: inst, model: mod },
+          descriptor: effort.descriptor,
+          execEnvId: targetEnvId,
+          execEnvLabel: envRoute.label,
+          sessionEnvId,
+          sessionEnvLabel,
+          isCrossEnv,
+          isLocal: Boolean(envRoute.isLocal),
+          canSwitchToLocal: false,
+          blockedReason: "",
+          fallbackNote: "",
+          label: `${findDisplayName(inst, mod)}（预测专用）${effort.effortLabel ? ` · ${effort.effortLabel}` : ""}`,
+        };
+      }
+      predictFallbackNote = `已保存的预测模型 ${inst} / ${mod} 在「${envRoute.label}」不可用，已自动降级为低档`;
+    }
+
     let baseSelection = null;
     let baseLabel = "";
     let blockedReason = "";
 
-    if (settings.modelMode === "specific" && settings.specificInstanceId && settings.specificModel) {
-      baseSelection = { instanceId: settings.specificInstanceId, model: settings.specificModel };
-      baseLabel = `${settings.specificInstanceId} / ${settings.specificModel}`;
-    } else if (settings.modelMode === "follow") {
-      const detected = detectComposerModelSelection(surface);
+    if (prefs.modelMode === "specific" && prefs.specificInstanceId && prefs.specificModel) {
+      if (hasNoInventoryYet || isModelAvailableInGroups(availableGroups, prefs.specificInstanceId, prefs.specificModel)) {
+        baseSelection = { instanceId: prefs.specificInstanceId, model: prefs.specificModel };
+        baseLabel = findDisplayName(prefs.specificInstanceId, prefs.specificModel);
+      } else {
+        blockedReason = `环境「${envRoute.label}」上未找到可用模型 ${prefs.specificInstanceId} / ${prefs.specificModel}，请在设置中重新选择可用模型或切回本机执行。`;
+      }
+    } else if (prefs.modelMode === "follow") {
+      // Same env: strictly follow current session model (reporting restriction if blocked).
+      // Cross env: require exact same-name available match on execution env first, otherwise cleanly use execution env's default!
+      const detected = detectComposerModelSelection(surface, targetEnvId, { crossEnv: isCrossEnv });
       if (detected && !detected.restricted) {
         baseSelection = { instanceId: detected.instanceId, model: detected.model };
-        baseLabel = `${detected.display}（跟随会话）`;
-      } else if (detected && detected.restricted) {
+        baseLabel = isCrossEnv ? `${detected.display}（跨机匹配）` : `${detected.display}（跟随会话）`;
+      } else if (detected && detected.restricted && !isCrossEnv) {
         blockedReason = `当前会话模型「${detected.display}」不可用于后台文本生成：${detected.reason}`;
       } else if (envSettings?.defaultModelSelection?.instanceId && envSettings?.defaultModelSelection?.model) {
         const d = envSettings.defaultModelSelection;
-        const p = findProviderByInstanceId(d.instanceId);
-        if (p && p.supportsTextGeneration !== false) {
+        if (hasNoInventoryYet || isModelAvailableInGroups(availableGroups, d.instanceId, d.model)) {
           baseSelection = { instanceId: d.instanceId, model: d.model };
-          baseLabel = `${d.instanceId} / ${d.model}（默认）`;
+          baseLabel = `${findDisplayName(d.instanceId, d.model)}（${isCrossEnv ? `${envRoute.label}默认` : "默认"}）`;
         }
       }
     }
 
     if (!baseSelection && !blockedReason) {
-      const cur = envSettings?.speechPostProcessingModelSelection || envSettings?.textGenerationModelSelection;
-      if (cur?.instanceId && cur?.model) {
-        const effort = resolveEffortOptionsForModel(cur.instanceId, cur.model);
-        const needsCustomEffort = effort.options !== undefined;
+      // Check T3 default candidates in priority order without letting a restricted baseline short-circuit a usable textGenerationModelSelection
+      const defaultCandidates = [
+        baseline,
+        envSettings?.textGenerationModelSelection,
+        envSettings?.speechPostProcessingModelSelection,
+      ].filter((c) => c?.instanceId && c?.model);
+      const seenCand = new Set();
+      for (const cur of defaultCandidates) {
+        const key = `${cur.instanceId}::${cur.model}`;
+        if (seenCand.has(key)) continue;
+        seenCand.add(key);
+        const curUsable = hasNoInventoryYet || isModelAvailableInGroups(availableGroups, cur.instanceId, cur.model);
+        if (!curUsable) continue;
+        const effort = resolveEffortOptionsForModel(cur.instanceId, cur.model, { envId: targetEnvId, forceLowest, prefs });
+        const desiredOptions = effort.options !== undefined ? effort.options : cur.options;
+        const selection = {
+          instanceId: cur.instanceId,
+          model: cur.model,
+          ...(Array.isArray(desiredOptions) && desiredOptions.length > 0 ? { options: desiredOptions } : {}),
+        };
         return {
-          selection: needsCustomEffort
-            ? { instanceId: cur.instanceId, model: cur.model, options: effort.options }
-            : null,
+          selection,
           targetModel: { instanceId: cur.instanceId, model: cur.model },
           descriptor: effort.descriptor,
+          execEnvId: targetEnvId,
+          execEnvLabel: envRoute.label,
+          sessionEnvId,
+          sessionEnvLabel,
+          isCrossEnv,
+          isLocal: Boolean(envRoute.isLocal),
+          canSwitchToLocal: false,
           blockedReason: "",
-          label: `${cur.instanceId} / ${cur.model}（T3 默认）${effort.effortLabel ? ` · ${effort.effortLabel}` : ""}`,
+          fallbackNote: predictFallbackNote,
+          label: `${findDisplayName(cur.instanceId, cur.model)}（T3 默认）${effort.effortLabel ? ` · ${effort.effortLabel}` : ""}`,
         };
       }
       if (availableGroups.length > 0) {
@@ -2223,27 +3631,49 @@
         baseSelection = { instanceId: first.instanceId, model: first.model };
         baseLabel = `${availableGroups[0].label} / ${first.name}`;
       } else {
+        const localEnv = envs.find((e) => e.isLocal && isEnvironmentOnline(e));
         return {
           selection: null,
           targetModel: null,
           descriptor: null,
-          blockedReason: "未找到可用于后台文本生成的模型，请在设置中检查已接入驱动。",
+          execEnvId: targetEnvId,
+          execEnvLabel: envRoute.label,
+          sessionEnvId,
+          sessionEnvLabel,
+          isCrossEnv,
+          isLocal: Boolean(envRoute.isLocal),
+          canSwitchToLocal: Boolean(localEnv && localEnv.environmentId !== targetEnvId),
+          blockedReason: `环境「${envRoute.label}」未找到可用于后台文本生成的模型，请在设置中切换执行环境或检查已接入驱动。`,
+          fallbackNote: predictFallbackNote,
           label: "无可用文本生成模型",
         };
       }
     }
 
     if (blockedReason) {
+      const localEnv = envs.find((e) => e.isLocal && isEnvironmentOnline(e));
       return {
         selection: null,
         targetModel: null,
         descriptor: null,
+        execEnvId: targetEnvId,
+        execEnvLabel: envRoute.label,
+        sessionEnvId,
+        sessionEnvLabel,
+        isCrossEnv,
+        isLocal: Boolean(envRoute.isLocal),
+        canSwitchToLocal: Boolean(localEnv && localEnv.environmentId !== targetEnvId),
         blockedReason,
-        label: "当前会话模型被 T3 限制 · 请在设置中选择可用模型",
+        fallbackNote: predictFallbackNote,
+        label: "当前环境模型受限 · 请切换模型或执行环境",
       };
     }
 
-    const effort = resolveEffortOptionsForModel(baseSelection.instanceId, baseSelection.model);
+    const effort = resolveEffortOptionsForModel(baseSelection.instanceId, baseSelection.model, {
+      envId: targetEnvId,
+      forceLowest,
+      prefs,
+    });
     const selection = {
       instanceId: baseSelection.instanceId,
       model: baseSelection.model,
@@ -2253,7 +3683,15 @@
       selection,
       targetModel: baseSelection,
       descriptor: effort.descriptor,
+      execEnvId: targetEnvId,
+      execEnvLabel: envRoute.label,
+      sessionEnvId,
+      sessionEnvLabel,
+      isCrossEnv,
+      isLocal: Boolean(envRoute.isLocal),
+      canSwitchToLocal: false,
       blockedReason: "",
+      fallbackNote: predictFallbackNote,
       label: `${baseLabel}${effort.effortLabel ? ` · ${effort.effortLabel}` : ""}`,
     };
   }
@@ -2266,11 +3704,11 @@
     return JSON.stringify(norm(a)) === JSON.stringify(norm(b));
   }
 
-  async function ensureModelApplied(desiredSelection) {
+  async function ensureModelApplied(desiredSelection, envId) {
     if (!desiredSelection) return;
     const bridge = getBridge();
     if (!bridge?.setCleanupModel || !bridge?.getSettings) return;
-    const cur = bridge.getSettings()?.speechPostProcessingModelSelection;
+    const cur = bridge.getSettings(envId)?.speechPostProcessingModelSelection;
     if (
       cur &&
       cur.instanceId === desiredSelection.instanceId &&
@@ -2279,44 +3717,105 @@
     ) {
       return;
     }
-    await bridge.setCleanupModel(desiredSelection);
+    await bridge.setCleanupModel(desiredSelection, envId);
   }
 
-  async function invokeT3Model({ surface, text, instruction, signal }) {
+  // Per-environment async mutex so concurrent enhance/predict calls targeting the SAME machine never race on speechPostProcessingModelSelection
+  const envExecutionQueues = new Map();
+  function createAbortError() {
+    const err = new Error("Aborted");
+    err.name = "AbortError";
+    return err;
+  }
+
+  function withEnvironmentLock(envId, fn, signal) {
+    const key = envId || "__default__";
+    const prev = envExecutionQueues.get(key) || Promise.resolve();
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    const chained = prev.then(() => gate);
+    envExecutionQueues.set(key, chained);
+
+    return prev.then(async () => {
+      if (signal?.aborted) {
+        release();
+        if (envExecutionQueues.get(key) === chained) envExecutionQueues.delete(key);
+        throw createAbortError();
+      }
+      try {
+        return await fn();
+      } finally {
+        release();
+        if (envExecutionQueues.get(key) === chained) {
+          envExecutionQueues.delete(key);
+        }
+      }
+    });
+  }
+
+  async function invokeT3Model({ surface, text, instruction, signal, purpose = "enhance", execEnvId = "" }) {
     const bridge = getBridge();
     if (!bridge?.runPostProcess) {
       throw new Error(`插件桥接未就绪，请按 ${RELOAD_KEY_LABEL} 刷新窗口或重新运行 sync 命令。`);
     }
-    const target = bridge.getEnvTarget?.();
+
+    const resolved = resolveDesiredModelSelection(surface, { purpose, execEnvId });
+    if (resolved.blockedReason) {
+      const err = new Error(resolved.blockedReason);
+      err.canSwitchToLocal = Boolean(resolved.canSwitchToLocal);
+      throw err;
+    }
+
+    const targetEnvId = resolved.execEnvId;
+    const localReady = getEnvironmentInventory().some(
+      (e) => e.isLocal && e.hasPrepared && e.connectionPhase !== "disconnected" && e.connectionPhase !== "error" && e.environmentId !== targetEnvId,
+    );
+    const target = bridge.getEnvTarget?.(targetEnvId);
     if (!target?.prepared) {
-      throw new Error("未检测到活跃会话环境，请先打开一个项目会话。");
+      const err = new Error(
+        `执行环境「${resolved.execEnvLabel || targetEnvId || "当前环境"}」连接未就绪或缺少操作权限。`,
+      );
+      err.canSwitchToLocal = Boolean(resolved.canSwitchToLocal || localReady);
+      throw err;
     }
 
-    const { selection, blockedReason } = resolveDesiredModelSelection(surface);
-    if (blockedReason) {
-      throw new Error(blockedReason);
-    }
-    if (selection) {
-      await ensureModelApplied(selection);
-    }
-
-    const startedAt = performance.now();
-    const res = await bridge.runPostProcess(
-      target.prepared,
-      text,
-      { text: "", selection: { start: 0, end: 0 } },
-      {
-        speechCustomWords: [],
-        speechPostProcessingPrompt: {
-          mode: "custom",
-          customInstructions: instruction,
-        },
+    return withEnvironmentLock(
+      targetEnvId,
+      async () => {
+        if (signal?.aborted) throw createAbortError();
+        try {
+          if (resolved.selection) {
+            await ensureModelApplied(resolved.selection, targetEnvId);
+          }
+          if (signal?.aborted) throw createAbortError();
+          const startedAt = performance.now();
+          const res = await bridge.runPostProcess(
+            target.prepared,
+            text,
+            { text: "", selection: { start: 0, end: 0 } },
+            {
+              speechCustomWords: [],
+              speechPostProcessingPrompt: {
+                mode: "custom",
+                customInstructions: instruction,
+              },
+            },
+            signal,
+          );
+          lastDurationMs = Math.round(performance.now() - startedAt);
+          lastError = "";
+          return String(res?.text || "");
+        } catch (err) {
+          if (err && typeof err === "object" && !signal?.aborted && localReady && err.canSwitchToLocal === undefined) {
+            err.canSwitchToLocal = true;
+          }
+          throw err;
+        }
       },
       signal,
     );
-    lastDurationMs = Math.round(performance.now() - startedAt);
-    lastError = "";
-    return String(res?.text || "");
   }
 
   function escapeHtml(str) {
@@ -2335,6 +3834,8 @@
   let activePopover = null;
   let activePopoverAnchor = null;
   let activePopoverCleanup = null;
+  let activePopoverRefresh = null;
+  let activePopoverFooterRefresh = null;
 
   function closePopover() {
     if (activePopover) {
@@ -2349,6 +3850,8 @@
       activePopoverCleanup();
       activePopoverCleanup = null;
     }
+    activePopoverRefresh = null;
+    activePopoverFooterRefresh = null;
   }
 
   function openSettingsPopover(anchorBtn, surface, onSettingsChanged) {
@@ -2362,42 +3865,6 @@
     pop.className = "t3ca-popover";
     pop.dataset.anchorId = anchorBtn.dataset.t3caAnchorId;
 
-    const { availableGroups, restrictedProviders } = getProviderInventory();
-    const bridgeReady = !!getBridge()?.runPostProcess && !!getBridge()?.getEnvTarget?.()?.prepared;
-
-    const modelOptionsHtml = [
-      `<option value="__follow__" ${settings.modelMode === "follow" ? "selected" : ""}>✨ 跟随当前会话模型（推荐）</option>`,
-      `<option value="__t3_default__" ${settings.modelMode === "t3_default" ? "selected" : ""}>🔧 沿用 T3 默认文本生成模型</option>`,
-      ...availableGroups.map((g) => {
-        const opts = g.models
-          .map((m) => {
-            const val = `${m.instanceId}::${m.model}`;
-            const selected =
-              settings.modelMode === "specific" &&
-              settings.specificInstanceId === m.instanceId &&
-              settings.specificModel === m.model;
-            return `<option value="${escapeHtml(val)}" ${selected ? "selected" : ""}>${escapeHtml(m.name)}</option>`;
-          })
-          .join("");
-        return `<optgroup label="${escapeHtml(g.label)}">${opts}</optgroup>`;
-      }),
-      ...(restrictedProviders.length > 0
-        ? [
-            `<optgroup label="被 T3 限制后台文本生成（不可选）">${restrictedProviders
-              .map((r) => `<option disabled>${escapeHtml(r.label)}（未开放后台文本生成）</option>`)
-              .join("")}</optgroup>`,
-          ]
-        : []),
-    ].join("");
-
-    const restrictedNoticeHtml =
-      restrictedProviders.length > 0
-        ? `<div class="t3ca-model-notice">
-            <span>⚠️</span>
-            <span><b>${escapeHtml(restrictedProviders.map((r) => r.label).join(" / "))} 未开放后台文本生成</b>：${escapeHtml(restrictedProviders[0].reason)}</span>
-          </div>`
-        : "";
-
     const presetOptionsHtml = Object.entries(ENHANCE_PRESETS)
       .map(
         ([key, item]) =>
@@ -2405,44 +3872,82 @@
       )
       .join("");
 
+    const statsSummary = formatPredictStatsSummary();
+
     pop.innerHTML = `
       <div class="t3ca-pop-header">
         <div class="t3ca-pop-title">
           <span>提示词助手</span>
-          <span class="t3ca-pop-badge" data-ready="${bridgeReady ? "true" : "false"}">${bridgeReady ? "已连接 T3 模型" : "等待会话"}</span>
+          <span class="t3ca-pop-badge" data-role="ready-badge" data-ready="false">等待会话</span>
         </div>
         <button type="button" class="t3ca-icon-x" data-role="close-pop" aria-label="关闭设置">×</button>
       </div>
       <div class="t3ca-pop-body">
-        <div class="t3ca-field">
-          <div class="t3ca-field-head">
-            <label>使用模型</label>
-            <span class="t3ca-field-hint">直接复用 T3 已接入模型</span>
-          </div>
-          <select class="t3ca-select" data-role="model-select">${modelOptionsHtml}</select>
-          ${restrictedNoticeHtml}
+        <div class="t3ca-route-card" data-role="route-card" data-ok="true">
+          <div class="t3ca-route-flow" data-role="route-flow"></div>
+          <span class="t3ca-route-tag" data-role="route-tag">已就绪</span>
         </div>
 
         <div class="t3ca-field">
           <div class="t3ca-field-head">
-            <span class="t3ca-field-label" data-role="effort-label">模型强度（拖动调节）</span>
-            <span class="t3ca-effort-badge" data-role="effort-badge">模型默认</span>
+            <span class="t3ca-field-label">执行环境路由</span>
+            <span class="t3ca-field-hint" data-role="env-hint">单机环境</span>
           </div>
-          <div class="t3ca-slider-card" data-role="slider-card">
-            <div class="t3ca-slider-hit" data-role="slider-hit" role="slider" tabindex="0" aria-label="模型强度">
-              <div class="t3ca-slider-rail">
-                <div class="t3ca-slider-fill" data-role="slider-fill" style="width:0%"></div>
-                <div class="t3ca-slider-thumb" data-role="slider-thumb" style="left:0%"></div>
-              </div>
+          <div class="t3ca-seg-pills" data-role="exec-mode-pills">
+            <button type="button" class="t3ca-seg-pill" data-mode="local_first" data-active="false">🖥️ 本机优先</button>
+            <button type="button" class="t3ca-seg-pill" data-mode="follow_session" data-active="false">🔁 跟随会话</button>
+            <button type="button" class="t3ca-seg-pill" data-mode="specific" data-active="false">📌 指定机器</button>
+          </div>
+          <div class="t3ca-env-list" data-role="env-list" style="display:none"></div>
+        </div>
+
+        <div class="t3ca-env-panel" data-role="env-panel">
+          <div class="t3ca-env-panel-head">
+            <span class="t3ca-env-panel-title" data-role="env-panel-title">
+              <span class="t3ca-env-dot" data-role="env-panel-dot" data-state="online"></span>
+              <span data-role="env-panel-name">正在配置：当前环境</span>
+            </span>
+            <button type="button" class="t3ca-link-btn" data-role="env-reset-btn" style="display:none">重置默认</button>
+          </div>
+
+          <div class="t3ca-field">
+            <div class="t3ca-field-head">
+              <label>增强使用模型</label>
+              <span class="t3ca-field-hint" data-role="model-env-hint">按当前执行环境独立保存</span>
             </div>
-            <div class="t3ca-slider-ticks" data-role="slider-ticks"></div>
+            <select class="t3ca-select" data-role="model-select"></select>
+            <div data-role="restricted-notice-slot"></div>
+          </div>
+
+          <div class="t3ca-field">
+            <div class="t3ca-field-head">
+              <span class="t3ca-field-label" data-role="effort-label">模型强度（拖动调节）</span>
+              <span class="t3ca-effort-badge" data-role="effort-badge">模型默认</span>
+            </div>
+            <div class="t3ca-slider-card" data-role="slider-card">
+              <div class="t3ca-slider-hit" data-role="slider-hit" role="slider" tabindex="0" aria-label="模型强度">
+                <div class="t3ca-slider-rail">
+                  <div class="t3ca-slider-fill" data-role="slider-fill" style="width:0%"></div>
+                  <div class="t3ca-slider-thumb" data-role="slider-thumb" style="left:0%"></div>
+                </div>
+              </div>
+              <div class="t3ca-slider-ticks" data-role="slider-ticks"></div>
+            </div>
+          </div>
+
+          <div class="t3ca-field">
+            <div class="t3ca-field-head">
+              <label>自动预测模型</label>
+              <span class="t3ca-field-hint" data-role="predict-hint">${escapeHtml(statsSummary || "优先低强度/快模型降延迟")}</span>
+            </div>
+            <select class="t3ca-select" data-role="predict-model-select"></select>
           </div>
         </div>
 
         <div class="t3ca-field">
           <div class="t3ca-field-head">
             <span class="t3ca-field-label">预测采纳快捷键</span>
-            <span class="t3ca-field-hint">有预测时优先截获，防冲突</span>
+            <span class="t3ca-field-hint">空框支持 → 采纳，防冲突</span>
           </div>
           <div class="t3ca-seg-pills" data-role="accept-key-pills">
             <button type="button" class="t3ca-seg-pill" data-key="tab" data-active="${settings.acceptKey === "tab"}">Tab（优先）</button>
@@ -2454,7 +3959,7 @@
         <div class="t3ca-field">
           <div class="t3ca-field-head">
             <label>提示词增强模式</label>
-            <span class="t3ca-field-hint">快捷键 ${escapeHtml(ENHANCE_KEY_LABEL)} · 保真 @/$ 引用</span>
+            <span class="t3ca-field-hint">快捷键 ${escapeHtml(ENHANCE_KEY_LABEL)} · 切会话不中断</span>
           </div>
           <select class="t3ca-select" data-role="preset-select">${presetOptionsHtml}</select>
         </div>
@@ -2475,7 +3980,7 @@
         <div class="t3ca-row">
           <div class="t3ca-row-label">
             <span class="t3ca-row-title">回复完成后自动预测下一句</span>
-            <span class="t3ca-row-sub">AI 回复结束且输入框为空时自动推荐下一句（会消耗额度）</span>
+            <span class="t3ca-row-sub">严选短指令 · 自动接管并覆盖 T3 原生建议，报错/收尾自动沉默</span>
           </div>
           <button type="button" class="t3ca-toggle" role="switch" data-role="auto-predict-next-turn" aria-checked="${settings.autoPredictNextTurn ? "true" : "false"}"></button>
         </div>
@@ -2498,7 +4003,12 @@
         </div>
       </div>
       <div class="t3ca-pop-footer" data-role="pop-footer" data-error="false">
-        <span data-role="status-text"></span>
+        <div class="t3ca-pop-footer-left">
+          <span data-role="status-text"></span>
+          <span class="t3ca-pop-footer-sub" data-role="predict-status-text" style="display:none"></span>
+          <span class="t3ca-pop-footer-diag" data-role="predict-diag-text" data-tone="muted"><span class="t3ca-pop-footer-diag-text" data-role="predict-diag-label"></span></span>
+        </div>
+        <button type="button" class="t3ca-mini-btn primary" data-role="footer-local-btn" style="display:none">切回本机</button>
         <span data-role="duration-text">${lastDurationMs !== null ? `${lastDurationMs}ms` : ""}</span>
       </div>
     `;
@@ -2509,17 +4019,32 @@
     anchorBtn.dataset.open = "true";
 
     function positionPopover() {
+      if (!anchorBtn.isConnected) return;
       const rect = anchorBtn.getBoundingClientRect();
       const popRect = pop.getBoundingClientRect();
       const left = Math.max(12, Math.min(window.innerWidth - popRect.width - 12, rect.right - popRect.width));
-      const top = Math.max(12, rect.top - popRect.height - 10);
+      const maxTop = Math.max(12, window.innerHeight - popRect.height - 12);
+      const top = Math.max(12, Math.min(maxTop, rect.top - popRect.height - 10));
       pop.style.left = `${left}px`;
       pop.style.top = `${top}px`;
     }
     positionPopover();
 
     const closeBtn = pop.querySelector('[data-role="close-pop"]');
+    const readyBadgeEl = pop.querySelector('[data-role="ready-badge"]');
+    const routeCardEl = pop.querySelector('[data-role="route-card"]');
+    const routeFlowEl = pop.querySelector('[data-role="route-flow"]');
+    const routeTagEl = pop.querySelector('[data-role="route-tag"]');
+    const envHintEl = pop.querySelector('[data-role="env-hint"]');
+    const execModePills = pop.querySelectorAll('[data-role="exec-mode-pills"] .t3ca-seg-pill');
+    const envListEl = pop.querySelector('[data-role="env-list"]');
+    const envPanelDotEl = pop.querySelector('[data-role="env-panel-dot"]');
+    const envPanelNameEl = pop.querySelector('[data-role="env-panel-name"]');
+    const envResetBtn = pop.querySelector('[data-role="env-reset-btn"]');
+    const modelEnvHintEl = pop.querySelector('[data-role="model-env-hint"]');
     const modelSelect = pop.querySelector('[data-role="model-select"]');
+    const restrictedNoticeSlot = pop.querySelector('[data-role="restricted-notice-slot"]');
+    const predictModelSelect = pop.querySelector('[data-role="predict-model-select"]');
     const effortLabelEl = pop.querySelector('[data-role="effort-label"]');
     const effortBadgeEl = pop.querySelector('[data-role="effort-badge"]');
     const sliderCard = pop.querySelector('[data-role="slider-card"]');
@@ -2538,22 +4063,302 @@
     const debounceSelect = pop.querySelector('[data-role="debounce-select"]');
     const popFooter = pop.querySelector('[data-role="pop-footer"]');
     const statusTextEl = pop.querySelector('[data-role="status-text"]');
+    const predictStatusEl = pop.querySelector('[data-role="predict-status-text"]');
+    const predictDiagEl = pop.querySelector('[data-role="predict-diag-text"]');
+    const predictDiagLabelEl = pop.querySelector('[data-role="predict-diag-label"]');
+    const footerLocalBtn = pop.querySelector('[data-role="footer-local-btn"]');
+    const durationTextEl = pop.querySelector('[data-role="duration-text"]');
 
     let currentSteps = [];
     let currentStepIdx = 0;
     let currentDescriptor = null;
+    let currentExecEnvId = "";
+
+    function pickDefaultSpecificEnv(envs, sessionEnvId) {
+      const online = envs.filter(isEnvironmentOnline);
+      const sessionHit = sessionEnvId && online.find((e) => e.environmentId === sessionEnvId);
+      if (sessionHit) return sessionHit.environmentId;
+      const localHit = online.find((e) => e.isLocal);
+      if (localHit) return localHit.environmentId;
+      return online[0]?.environmentId || envs[0]?.environmentId || "";
+    }
+
+    function renderEnvScopedModelControls() {
+      const envs = getEnvironmentInventory();
+      const envById = new Map(envs.map((e) => [e.environmentId, e]));
+      const ctx = resolveSurfaceThreadContext(surface, location.href);
+      const sessionEnvId = ctx.environmentId || "";
+      const sessionEnv = sessionEnvId ? envById.get(sessionEnvId) : null;
+      const sessionLabel = sessionEnv ? formatEnvLabel(sessionEnv) : sessionEnvId || "当前会话";
+
+      const envRoute = resolveExecutionEnvironment({ sessionEnvId, environments: envs });
+      currentExecEnvId = envRoute.environmentId || "";
+      const execMode = settings.execEnvMode || "local_first";
+      const isCrossEnv = Boolean(sessionEnvId && currentExecEnvId && sessionEnvId !== currentExecEnvId);
+      const ready = !!getBridge()?.runPostProcess && envRoute.ok;
+
+      readyBadgeEl.dataset.ready = ready ? "true" : "false";
+      readyBadgeEl.textContent = ready ? envRoute.label || "已连接" : "不可用";
+
+      const onlineCount = envs.filter(isEnvironmentOnline).length;
+      envHintEl.textContent =
+        envs.length > 1 ? `已连 ${onlineCount}/${envs.length} 台 · 按机独立保存` : "单机环境";
+
+      // Route summary card
+      routeCardEl.dataset.ok = ready ? "true" : "false";
+      if (envs.length > 1 || isCrossEnv || !ready) {
+        routeFlowEl.innerHTML = `<span class="t3ca-route-node" title="当前会话所属环境">会话：${escapeHtml(sessionLabel)}</span><span class="t3ca-route-arrow">→</span><span class="t3ca-route-node exec" title="实际执行增强与预测的环境">执行：${escapeHtml(envRoute.label || "未连接")}</span>`;
+      } else {
+        routeFlowEl.innerHTML = `<span class="t3ca-route-node exec">执行环境：${escapeHtml(envRoute.label || "本机")}</span>`;
+      }
+      if (!ready) {
+        routeTagEl.dataset.tone = "error";
+        routeTagEl.textContent = envRoute.connectionPhase === "connecting" ? "重连中" : "不可用";
+      } else if (isCrossEnv) {
+        routeTagEl.dataset.tone = "cross";
+        routeTagEl.textContent = "跨机代跑";
+      } else {
+        routeTagEl.dataset.tone = "ok";
+        routeTagEl.textContent = envRoute.isLocal ? "本机直连" : "同机直连";
+      }
+
+      execModePills.forEach((p) => {
+        p.dataset.active = p.dataset.mode === execMode ? "true" : "false";
+      });
+
+      // Machine selector list shown when execMode === "specific" (with offline sentinel if saved machine disappeared)
+      if (execMode === "specific") {
+        const listItems = [...envs];
+        if (settings.execSpecificEnvId && !envById.has(settings.execSpecificEnvId)) {
+          listItems.unshift({
+            environmentId: settings.execSpecificEnvId,
+            label: settings.execSpecificEnvId,
+            isLocal: false,
+            connectionPhase: "disconnected",
+            hasPrepared: false,
+            availableModelCount: 0,
+            restrictedProviderCount: 0,
+            _missing: true,
+          });
+        }
+        envListEl.innerHTML = listItems
+          .map((env) => {
+            const online = isEnvironmentOnline(env);
+            const active = settings.execSpecificEnvId === env.environmentId;
+            const dotState = online ? "online" : env.connectionPhase === "connecting" ? "connecting" : "offline";
+            const customTag = hasCustomEnvPrefs(env.environmentId) ? " · 已配" : "";
+            const countText = !online
+              ? env._missing
+                ? "已离线"
+                : env.connectionPhase === "connecting"
+                  ? "重连中"
+                  : "不可用"
+              : typeof env.availableModelCount === "number"
+                ? `${env.availableModelCount} 模型${customTag}`
+                : `${env.providerCount || 0} 驱动${customTag}`;
+            const chips = [
+              env.isLocal ? `<span class="t3ca-env-chip">本机</span>` : "",
+              sessionEnvId && env.environmentId === sessionEnvId
+                ? `<span class="t3ca-env-chip session">当前会话</span>`
+                : "",
+            ].join("");
+            return `<button type="button" class="t3ca-env-item" data-env-id="${escapeHtml(env.environmentId)}" data-active="${active}" data-online="${online}">
+              <span class="t3ca-env-item-left">
+                <span class="t3ca-env-dot" data-state="${dotState}"></span>
+                <span class="t3ca-env-name">${escapeHtml(env.label || env.environmentId)}</span>
+                ${chips}
+              </span>
+              <span class="t3ca-env-meta">${escapeHtml(countText)}</span>
+            </button>`;
+          })
+          .join("");
+        envListEl.style.display = "flex";
+        envListEl.querySelectorAll(".t3ca-env-item").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const id = btn.dataset.envId || "";
+            settings = { ...settings, execEnvMode: "specific", execSpecificEnvId: id };
+            lastError = "";
+            clearAutoPredictCooldowns();
+            saveSettings(settings);
+            renderEnvScopedModelControls();
+            renderEffortSlider();
+            onSettingsChanged({ modelChanged: true });
+          });
+        });
+      } else {
+        envListEl.style.display = "none";
+        envListEl.innerHTML = "";
+      }
+
+      // Per-environment scoped configuration header
+      envPanelDotEl.dataset.state = ready
+        ? "online"
+        : envRoute.connectionPhase === "connecting"
+          ? "connecting"
+          : "offline";
+      envPanelNameEl.textContent = `正在配置：${envRoute.label || "当前环境"}`;
+      envResetBtn.style.display = hasCustomEnvPrefs(currentExecEnvId) ? "inline-block" : "none";
+      modelEnvHintEl.textContent = isCrossEnv
+        ? "独立归属该执行机，不影响其他机器"
+        : envs.length > 1
+          ? "仅作用于该机器，切机自动记忆"
+          : "直接复用 T3 已接入模型";
+
+      const prefs = getEffectiveModelPrefs(currentExecEnvId);
+      const { availableGroups, restrictedProviders } = getProviderInventory(currentExecEnvId);
+      const hasNoInventoryYet = availableGroups.length === 0 && restrictedProviders.length === 0;
+
+      const specificHasOption =
+        prefs.modelMode === "specific" &&
+        Boolean(prefs.specificInstanceId && prefs.specificModel) &&
+        isModelAvailableInGroups(availableGroups, prefs.specificInstanceId, prefs.specificModel);
+      const specificNeedsPlaceholder =
+        prefs.modelMode === "specific" && Boolean(prefs.specificInstanceId && prefs.specificModel) && !specificHasOption;
+      const specificIsInvalid = specificNeedsPlaceholder && !hasNoInventoryYet;
+
+      const followLabel = isCrossEnv
+        ? "✨ 智能跟随（优先同名匹配，否则用执行机默认）"
+        : "✨ 跟随当前会话模型（推荐）";
+
+      modelSelect.dataset.invalid = specificIsInvalid ? "true" : "false";
+      modelSelect.innerHTML = [
+        ...(specificNeedsPlaceholder
+          ? [
+              `<option value="${escapeHtml(`${prefs.specificInstanceId}::${prefs.specificModel}`)}" selected>${
+                hasNoInventoryYet
+                  ? `⏳ [待连接/加载中] ${escapeHtml(prefs.specificInstanceId)} / ${escapeHtml(prefs.specificModel)}`
+                  : `⚠️ [当前环境不可用] ${escapeHtml(prefs.specificInstanceId)} / ${escapeHtml(prefs.specificModel)}（请重选）`
+              }</option>`,
+            ]
+          : []),
+        `<option value="__follow__" ${prefs.modelMode === "follow" ? "selected" : ""}>${followLabel}</option>`,
+        `<option value="__t3_default__" ${prefs.modelMode === "t3_default" ? "selected" : ""}>🔧 沿用 T3 默认文本生成模型</option>`,
+        ...availableGroups.map((g) => {
+          const opts = g.models
+            .map((m) => {
+              const val = `${m.instanceId}::${m.model}`;
+              const selected =
+                specificHasOption &&
+                prefs.modelMode === "specific" &&
+                prefs.specificInstanceId === m.instanceId &&
+                prefs.specificModel === m.model;
+              return `<option value="${escapeHtml(val)}" ${selected ? "selected" : ""}>${escapeHtml(m.name)}</option>`;
+            })
+            .join("");
+          return `<optgroup label="${escapeHtml(g.label)}">${opts}</optgroup>`;
+        }),
+        ...(restrictedProviders.length > 0
+          ? [
+              `<optgroup label="被 T3 限制后台文本生成（不可选）">${restrictedProviders
+                .map((r) => `<option disabled>${escapeHtml(r.label)}（未开放后台文本生成）</option>`)
+                .join("")}</optgroup>`,
+            ]
+          : []),
+      ].join("");
+
+      restrictedNoticeSlot.innerHTML =
+        restrictedProviders.length > 0
+          ? `<div class="t3ca-model-notice">
+              <span>⚠️</span>
+              <span><b>${escapeHtml(restrictedProviders.map((r) => r.label).join(" / "))} 未开放后台文本生成</b>：${escapeHtml(restrictedProviders[0].reason)}</span>
+            </div>`
+          : "";
+
+      const predMode = prefs.predictModelMode || "same_low";
+      const predHasOption =
+        predMode === "specific" &&
+        Boolean(prefs.predictSpecificInstanceId && prefs.predictSpecificModel) &&
+        isModelAvailableInGroups(availableGroups, prefs.predictSpecificInstanceId, prefs.predictSpecificModel);
+      const predNeedsPlaceholder =
+        predMode === "specific" && Boolean(prefs.predictSpecificInstanceId && prefs.predictSpecificModel) && !predHasOption;
+      const predIsInvalid = predNeedsPlaceholder && !hasNoInventoryYet;
+
+      predictModelSelect.dataset.invalid = predIsInvalid ? "true" : "false";
+      predictModelSelect.innerHTML = [
+        ...(predNeedsPlaceholder
+          ? [
+              `<option value="${escapeHtml(`${prefs.predictSpecificInstanceId}::${prefs.predictSpecificModel}`)}" selected>${
+                hasNoInventoryYet
+                  ? `⏳ [待连接/加载中] ${escapeHtml(prefs.predictSpecificInstanceId)} / ${escapeHtml(prefs.predictSpecificModel)}`
+                  : `⚠️ [不可用·已降级低档] ${escapeHtml(prefs.predictSpecificInstanceId)} / ${escapeHtml(prefs.predictSpecificModel)}`
+              }</option>`,
+            ]
+          : []),
+        `<option value="__same_low__" ${predMode === "same_low" ? "selected" : ""}>⚡ 同模型极速低档 / 关思考（推荐）</option>`,
+        `<option value="__same__" ${predMode === "same" ? "selected" : ""}>🔗 跟随增强模型与当前强度</option>`,
+        ...availableGroups.map((g) => {
+          const opts = g.models
+            .map((m) => {
+              const val = `${m.instanceId}::${m.model}`;
+              const selected =
+                predHasOption &&
+                predMode === "specific" &&
+                prefs.predictSpecificInstanceId === m.instanceId &&
+                prefs.predictSpecificModel === m.model;
+              return `<option value="${escapeHtml(val)}" ${selected ? "selected" : ""}>${escapeHtml(m.name)}（低档）</option>`;
+            })
+            .join("");
+          return `<optgroup label="${escapeHtml(g.label)}">${opts}</optgroup>`;
+        }),
+      ].join("");
+    }
 
     function updateFooterStatus() {
-      const curResolved = resolveDesiredModelSelection(surface);
+      const curEnhance = resolveDesiredModelSelection(surface, { purpose: "enhance" });
+      const curPredict = resolveDesiredModelSelection(surface, { purpose: "predict" });
+      const hasOnlineLocal = getEnvironmentInventory().some((e) => e.isLocal && isEnvironmentOnline(e));
+      const canFallbackLocal = Boolean(curEnhance.canSwitchToLocal || (!curEnhance.isLocal && hasOnlineLocal));
       if (lastError) {
         popFooter.dataset.error = "true";
         statusTextEl.textContent = `上次错误：${lastError}`;
-      } else if (curResolved.blockedReason) {
+        statusTextEl.title = lastError;
+        predictStatusEl.style.display = "none";
+        footerLocalBtn.style.display = canFallbackLocal ? "inline-block" : "none";
+        durationTextEl.style.display = canFallbackLocal ? "none" : "inline";
+      } else if (curEnhance.blockedReason) {
         popFooter.dataset.error = "true";
-        statusTextEl.textContent = curResolved.label;
+        statusTextEl.textContent = curEnhance.blockedReason;
+        statusTextEl.title = curEnhance.blockedReason;
+        predictStatusEl.style.display = "none";
+        footerLocalBtn.style.display = canFallbackLocal ? "inline-block" : "none";
+        durationTextEl.style.display = canFallbackLocal ? "none" : "inline";
       } else {
         popFooter.dataset.error = "false";
-        statusTextEl.textContent = `当前：${curResolved.label}`;
+        const envPrefix = curEnhance.execEnvLabel ? `[${curEnhance.execEnvLabel}] ` : "";
+        const enhanceSummary = `增强：${envPrefix}${curEnhance.label}`;
+        statusTextEl.textContent = enhanceSummary;
+        statusTextEl.title = enhanceSummary;
+        if (!curPredict.blockedReason && curPredict.label) {
+          const predSummary = curPredict.fallbackNote
+            ? `预测：${curPredict.label}（${curPredict.fallbackNote}）`
+            : `预测：${curPredict.label}`;
+          predictStatusEl.textContent = predSummary;
+          predictStatusEl.title = predSummary;
+          predictStatusEl.style.display = "block";
+        } else {
+          predictStatusEl.style.display = "none";
+        }
+        footerLocalBtn.style.display = "none";
+        durationTextEl.style.display = "inline";
+      }
+
+      if (predictDiagEl) {
+        const ctx = resolveSurfaceThreadContext(surface, location.href);
+        const rawDiag = getAutoPredictDiag(ctx.threadKey);
+        const effectiveDiag =
+          !settings.autoPredictNextTurn && hasNativePromptSuggestion(surface)
+            ? { status: "native_takeover", detail: "自动预测已关闭" }
+            : !settings.autoPredictNextTurn
+              ? { status: "disabled" }
+              : rawDiag || { status: "idle" };
+        const formatted = formatAutoPredictDiagnostic(effectiveDiag);
+        predictDiagEl.dataset.tone = formatted.tone;
+        if (predictDiagLabelEl) {
+          predictDiagLabelEl.textContent = `自动预测：${formatted.label}`;
+        } else {
+          predictDiagEl.textContent = `自动预测：${formatted.label}`;
+        }
+        predictDiagEl.title = formatted.title || formatted.label;
       }
     }
 
@@ -2582,26 +4387,26 @@
       applySliderVisual(pct, clamped);
 
       if (step.mode === "default") {
-        settings = { ...settings, effortMode: "default", effortOptionId: "", effortValue: "" };
+        updateEffectiveModelPrefs(currentExecEnvId, { effortMode: "default", effortOptionId: "", effortValue: "" });
       } else if (step.mode === "prefer_low") {
-        settings = { ...settings, effortMode: "prefer_low", effortOptionId: "", effortValue: "" };
+        updateEffectiveModelPrefs(currentExecEnvId, { effortMode: "prefer_low", effortOptionId: "", effortValue: "" });
       } else {
-        settings = {
-          ...settings,
+        updateEffectiveModelPrefs(currentExecEnvId, {
           effortMode: "specific",
           effortOptionId: currentDescriptor?.optionId || "",
           effortValue: step.value,
-        };
+        });
       }
       lastError = "";
       clearAutoPredictCooldowns();
       saveSettings(settings);
-      updateFooterStatus();
+      refreshAll();
       onSettingsChanged({ modelChanged: true });
     }
 
     function renderEffortSlider() {
-      const curResolved = resolveDesiredModelSelection(surface);
+      const curResolved = resolveDesiredModelSelection(surface, { purpose: "enhance" });
+      const prefs = getEffectiveModelPrefs(currentExecEnvId);
       currentDescriptor = curResolved.descriptor;
       currentSteps = buildEffortSliderSteps(currentDescriptor);
 
@@ -2623,11 +4428,11 @@
       sliderHit.setAttribute("aria-valuemax", String(currentSteps.length - 1));
 
       let activeIdx = 0;
-      if (settings.effortMode === "prefer_low") {
+      if (prefs.effortMode === "prefer_low") {
         const idx = currentSteps.findIndex((s) => s.mode === "prefer_low");
         activeIdx = idx !== -1 ? idx : 0;
-      } else if (settings.effortMode === "specific" && settings.effortValue) {
-        const idx = currentSteps.findIndex((s) => s.mode === "specific" && s.value === settings.effortValue);
+      } else if (prefs.effortMode === "specific" && prefs.effortValue) {
+        const idx = currentSteps.findIndex((s) => s.mode === "specific" && s.value === prefs.effortValue);
         activeIdx = idx !== -1 ? idx : 0;
       }
       currentStepIdx = activeIdx;
@@ -2649,7 +4454,6 @@
       const pct = currentSteps.length > 1 ? activeIdx / (currentSteps.length - 1) : 0;
       applySliderVisual(pct, activeIdx);
       updateFooterStatus();
-      positionPopover();
     }
 
     // Smooth 0-friction continuous pointer drag with gentle snap on release
@@ -2718,29 +4522,118 @@
       }
     });
 
-    renderEffortSlider();
+    const refreshAll = () => {
+      if (!pop.isConnected) return;
+      renderEnvScopedModelControls();
+      renderEffortSlider();
+      positionPopover();
+    };
+    activePopoverRefresh = refreshAll;
+    activePopoverFooterRefresh = () => {
+      if (!pop.isConnected) return;
+      updateFooterStatus();
+    };
+    refreshAll();
 
     closeBtn.addEventListener("click", () => closePopover());
+
+    execModePills.forEach((pill) => {
+      pill.addEventListener("click", () => {
+        const mode = pill.dataset.mode;
+        if (mode === "local_first") {
+          settings = { ...settings, execEnvMode: "local_first" };
+        } else if (mode === "follow_session") {
+          settings = { ...settings, execEnvMode: "follow_session" };
+        } else if (mode === "specific") {
+          const envs = getEnvironmentInventory();
+          const ctx = resolveSurfaceThreadContext(surface, location.href);
+          const nextSpecificId =
+            settings.execSpecificEnvId || pickDefaultSpecificEnv(envs, ctx.environmentId);
+          settings = { ...settings, execEnvMode: "specific", execSpecificEnvId: nextSpecificId };
+        }
+        lastError = "";
+        clearAutoPredictCooldowns();
+        saveSettings(settings);
+        refreshAll();
+        onSettingsChanged({ modelChanged: true });
+      });
+    });
+
+    envResetBtn.addEventListener("click", () => {
+      if (!currentExecEnvId) return;
+      resetEnvModelPrefs(currentExecEnvId);
+      lastError = "";
+      clearAutoPredictCooldowns();
+      saveSettings(settings);
+      refreshAll();
+      onSettingsChanged({ modelChanged: true });
+      showToast("已恢复该环境的默认模型设置");
+    });
+
+    footerLocalBtn.addEventListener("click", () => {
+      settings = { ...settings, execEnvMode: "local_first" };
+      lastError = "";
+      clearAutoPredictCooldowns();
+      saveSettings(settings);
+      refreshAll();
+      onSettingsChanged({ modelChanged: true });
+    });
 
     modelSelect.addEventListener("change", () => {
       const val = modelSelect.value;
       if (val === "__follow__") {
-        settings = { ...settings, modelMode: "follow" };
+        updateEffectiveModelPrefs(currentExecEnvId, {
+          modelMode: "follow",
+          specificInstanceId: "",
+          specificModel: "",
+        });
       } else if (val === "__t3_default__") {
-        settings = { ...settings, modelMode: "t3_default" };
+        updateEffectiveModelPrefs(currentExecEnvId, {
+          modelMode: "t3_default",
+          specificInstanceId: "",
+          specificModel: "",
+        });
       } else {
         const idx = val.indexOf("::");
-        settings = {
-          ...settings,
+        updateEffectiveModelPrefs(currentExecEnvId, {
           modelMode: "specific",
           specificInstanceId: val.slice(0, idx),
           specificModel: val.slice(idx + 2),
-        };
+        });
       }
       lastError = "";
       clearAutoPredictCooldowns();
       saveSettings(settings);
-      renderEffortSlider();
+      refreshAll();
+      onSettingsChanged({ modelChanged: true });
+    });
+
+    predictModelSelect.addEventListener("change", () => {
+      const val = predictModelSelect.value;
+      if (val === "__same_low__") {
+        updateEffectiveModelPrefs(currentExecEnvId, {
+          predictModelMode: "same_low",
+          predictSpecificInstanceId: "",
+          predictSpecificModel: "",
+        });
+      } else if (val === "__same__") {
+        updateEffectiveModelPrefs(currentExecEnvId, {
+          predictModelMode: "same",
+          predictSpecificInstanceId: "",
+          predictSpecificModel: "",
+        });
+      } else {
+        const idx = val.indexOf("::");
+        updateEffectiveModelPrefs(currentExecEnvId, {
+          predictModelMode: "specific",
+          predictSpecificInstanceId: val.slice(0, idx),
+          predictSpecificModel: val.slice(idx + 2),
+        });
+      }
+      lastError = "";
+      clearAutoPredictCooldowns();
+      saveSettings(settings);
+      refreshAll();
       onSettingsChanged({ modelChanged: true });
     });
 
@@ -2782,6 +4675,7 @@
       autoPredictNextTurnBtn.setAttribute("aria-checked", String(next));
       if (next) clearAutoPredictCooldowns();
       saveSettings(settings);
+      updateFooterStatus();
       onSettingsChanged({ autoNextTurnToggled: next });
     });
 
@@ -2826,8 +4720,23 @@
   // Global top-level window capture listener so Tab / accept key ALWAYS beats T3 built-in handlers when a prediction is visible
   const mountedControllers = new Set();
 
-  function matchesAcceptKey(e, editor) {
+  function matchesAcceptKey(e, editor, { predictionMode = "continue", target = null } = {}) {
     if (e.isComposing || e.keyCode === 229) return false;
+    const focusInEditor = Boolean(editor && target && typeof editor.contains === "function" && editor.contains(target));
+    // Align with Claude Code UX: when focus is inside an empty editor with an inline next-turn ghost,
+    // plain ArrowRight is also conflict-free and accepts the suggestion (never hijack toolbar/picker buttons!).
+    if (
+      predictionMode === "next_turn" &&
+      e.key === "ArrowRight" &&
+      !e.shiftKey &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      focusInEditor &&
+      isEditorEmpty(editor)
+    ) {
+      return true;
+    }
     const mode = settings.acceptKey || "tab";
     if (mode === "tab") {
       return e.key === "Tab" && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey;
@@ -2842,38 +4751,282 @@
         !e.metaKey &&
         !e.ctrlKey &&
         !e.altKey &&
-        (!editor || isCursorAtEnd(editor))
+        (!editor || (focusInEditor && isCursorAtEnd(editor)))
       );
     }
     return false;
   }
 
-  // Module-level bounded LRU stores across thread switches and surface remounts:
-  // - nextTurnCache: restore successful predictions instantaneously without re-burning quota
-  // - dismissedTurnKeys: turns explicitly closed/dismissed by the user
+  // Persisted + in-memory bounded LRU stores across reloads, thread switches, and surface remounts:
+  // - nextTurnCache: persisted short predictions (max 30, 24h TTL) -> 0ms restore after Cmd+R reload
+  // - dismissedTurnKeys: persisted tombstones (max 120, 24h TTL) -> Esc dismiss never resurrects on reload
+  // - silencedTurnKeys: turns where the model explicitly chose SILENCE (no error, no re-burn)
   // - failedTurnCooldowns: temporary failure backoff (30s) instead of permanent lock-out
   const nextTurnCache = new Map();
+  const nextTurnCacheMeta = new Map();
   const dismissedTurnKeys = new Set();
+  const dismissedTurnMeta = new Map();
+  const silencedTurnKeys = new Set();
   const failedTurnCooldowns = new Map();
+  const rejectedSuggestionsByThread = new Map();
+  const autoPredictDiagByThread = new Map();
+  let lastGlobalAutoPredictDiag = null;
 
-  function rememberNextTurnCache(key, text) {
-    if (!key || !text) return;
-    if (nextTurnCache.has(key)) nextTurnCache.delete(key);
-    nextTurnCache.set(key, text);
-    if (nextTurnCache.size > 50) {
-      const oldest = nextTurnCache.keys().next().value;
-      if (oldest !== undefined) nextTurnCache.delete(oldest);
+  const FILTER_REASON_LABELS = {
+    trigger_echo: "模型回吐触发词",
+    silence: "模型判定静默",
+    empty: "返回为空",
+    evaluative: "客套/评价语",
+    assistant_voice: "助手口吻",
+    generic_question: "泛化反问",
+    multiple_sentences: "多句偏长",
+    has_formatting: "含代码/格式噪声",
+    too_short: "内容过短",
+    too_long: "超过长度上限",
+    too_few_words: "英文词数过少",
+    too_many_words: "英文过长",
+    language_mismatch: "语种不一致",
+    meta_or_refusal: "拒答/元话语",
+    error_message: "返回报错文本",
+    automated_notification: "自动化通知",
+    repeat_last_user: "与上句重复",
+  };
+
+  function recordAutoPredictDiag(threadKey, entry) {
+    if (!entry || typeof entry !== "object") return;
+    const item = { ...entry, updatedAt: Date.now() };
+    lastGlobalAutoPredictDiag = item;
+    if (threadKey) {
+      if (autoPredictDiagByThread.has(threadKey)) autoPredictDiagByThread.delete(threadKey);
+      autoPredictDiagByThread.set(threadKey, item);
+      while (autoPredictDiagByThread.size > 40) {
+        const oldest = autoPredictDiagByThread.keys().next().value;
+        if (oldest === undefined) break;
+        autoPredictDiagByThread.delete(oldest);
+      }
+    }
+    // Only refresh lightweight footer status so background diagnostic updates never tear down open <select> dropdowns or active slider drags
+    if (activePopoverFooterRefresh) {
+      try {
+        activePopoverFooterRefresh();
+      } catch {
+        // ignore popover refresh errors
+      }
     }
   }
 
-  function rememberDismissedTurnKey(key) {
+  function getAutoPredictDiag(threadKey) {
+    if (threadKey) {
+      return autoPredictDiagByThread.get(threadKey) || null;
+    }
+    return lastGlobalAutoPredictDiag;
+  }
+
+  function formatAutoPredictDiagnostic(diag) {
+    if (!diag || !diag.status || diag.status === "idle") {
+      return { tone: "muted", label: "等待回复结束自动触发", title: "AI 回复完成且输入框为空时自动预测下一句" };
+    }
+    const preview = diag.text ? `「${takeHead(String(diag.text), 20)}」` : "";
+    if (diag.status === "predicted") {
+      const overrideNote = diag.overrodeNative ? " · 已覆盖原生建议" : "";
+      const dur = typeof diag.durationMs === "number" ? ` (${diag.durationMs}ms)` : "";
+      const label = `已预测 ${preview}${dur}${overrideNote}`.trim();
+      return { tone: "ok", label, title: diag.text ? `已预测：${diag.text}${overrideNote}` : label };
+    }
+    if (diag.status === "cached") {
+      const overrideNote = diag.overrodeNative ? " · 已覆盖原生建议" : "";
+      const label = `已预测(缓存) ${preview}${overrideNote}`.trim();
+      return { tone: "ok", label, title: diag.text ? `已预测（缓存恢复）：${diag.text}${overrideNote}` : label };
+    }
+    if (diag.status === "running") {
+      return { tone: "running", label: "预测生成中…", title: "正在后台预测下一句" };
+    }
+    if (diag.status === "waiting_dom") {
+      return { tone: "running", label: "等待新回复渲染就绪…", title: "检测到回复已结束，正在等待时间线更新" };
+    }
+    if (diag.status === "silenced") {
+      return { tone: "muted", label: "模型判定静默（无需追问）", title: "模型判断当前回合无需追问，保持安静" };
+    }
+    if (diag.status === "skipped_error_turn") {
+      return { tone: "muted", label: "本轮异常/中断，已自动沉默", title: "上一轮以报错或中断结束，跳过自动预测" };
+    }
+    if (diag.status === "filtered") {
+      const reasonText = FILTER_REASON_LABELS[diag.reason] || diag.reason || "低质量输出";
+      const rawHint = diag.rawSample ? ` · 原始输出：${takeHead(String(diag.rawSample), 40)}` : "";
+      return {
+        tone: "warn",
+        label: `被规则过滤（${reasonText}）`,
+        title: `被规则过滤（${reasonText}）${rawHint}`,
+      };
+    }
+    if (diag.status === "native_takeover") {
+      const note = diag.detail ? `（${diag.detail}）` : "";
+      return {
+        tone: "muted",
+        label: `已被 T3 原生建议接管${note}`,
+        title: `当前由 T3 原生建议接管${note}`,
+      };
+    }
+    if (diag.status === "disabled") {
+      return { tone: "muted", label: "已关闭", title: "可在上方重新开启「回复完成后自动预测下一句」" };
+    }
+    if (diag.status === "error") {
+      const msg = String(diag.error || "请求失败").trim();
+      return { tone: "error", label: `调用报错：${takeHead(msg, 32)}`, title: `调用报错：${msg}` };
+    }
+    return { tone: "muted", label: "就绪", title: "就绪" };
+  }
+
+  let predictStats = { shown: 0, accepted: 0, dismissed: 0 };
+
+  function loadPredictStats() {
+    try {
+      const raw = localStorage.getItem(STATS_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") {
+        predictStats = {
+          shown: Number(parsed.shown) || 0,
+          accepted: Number(parsed.accepted) || 0,
+          dismissed: Number(parsed.dismissed) || 0,
+        };
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  function recordPredictStat(kind) {
+    if (kind !== "shown" && kind !== "accepted" && kind !== "dismissed") return;
+    predictStats[kind] = (predictStats[kind] || 0) + 1;
+    try {
+      localStorage.setItem(STATS_STORAGE_KEY, JSON.stringify(predictStats));
+    } catch {
+      // ignore
+    }
+  }
+
+  function formatPredictStatsSummary() {
+    if (!predictStats.shown || predictStats.shown < 3) return "";
+    const pct = Math.round((predictStats.accepted / predictStats.shown) * 100);
+    return `采纳 ${predictStats.accepted}/${predictStats.shown} (${pct}%)`;
+  }
+
+  function rememberRejectedSuggestion(threadKey, text) {
+    if (!threadKey || !text) return;
+    const prev = rejectedSuggestionsByThread.get(threadKey) || [];
+    if (!prev.includes(text)) {
+      prev.push(text);
+      if (prev.length > 5) prev.shift();
+      rejectedSuggestionsByThread.set(threadKey, prev);
+    }
+    if (rejectedSuggestionsByThread.size > 40) {
+      const oldest = rejectedSuggestionsByThread.keys().next().value;
+      if (oldest !== undefined) rejectedSuggestionsByThread.delete(oldest);
+    }
+  }
+
+  function loadPersistedNextTurnCache(now = Date.now()) {
+    try {
+      const raw = localStorage.getItem(CACHE_STORAGE_KEY);
+      if (!raw) return 0;
+      const items = JSON.parse(raw);
+      if (!Array.isArray(items)) return 0;
+      let loaded = 0;
+      for (const item of items) {
+        if (!item || typeof item.k !== "string" || !item.k) continue;
+        const ts = typeof item.ts === "number" ? item.ts : 0;
+        if (now - ts > NEXT_TURN_CACHE_TTL_MS) continue;
+        if (item.d === true) {
+          dismissedTurnKeys.add(item.k);
+          dismissedTurnMeta.set(item.k, ts);
+          continue;
+        }
+        if (typeof item.t !== "string" || !item.t) continue;
+        nextTurnCache.set(item.k, item.t);
+        nextTurnCacheMeta.set(item.k, ts);
+        loaded += 1;
+      }
+      while (nextTurnCache.size > NEXT_TURN_CACHE_MAX) {
+        const oldest = nextTurnCache.keys().next().value;
+        if (oldest === undefined) break;
+        nextTurnCache.delete(oldest);
+        nextTurnCacheMeta.delete(oldest);
+      }
+      while (dismissedTurnKeys.size > DISMISSED_CACHE_MAX) {
+        const oldest = dismissedTurnKeys.values().next().value;
+        if (oldest === undefined) break;
+        dismissedTurnKeys.delete(oldest);
+        dismissedTurnMeta.delete(oldest);
+      }
+      return loaded;
+    } catch {
+      return 0;
+    }
+  }
+
+  function savePersistedNextTurnCache(now = Date.now()) {
+    try {
+      const items = [];
+      for (const [k, t] of nextTurnCache.entries()) {
+        const ts = nextTurnCacheMeta.get(k) || now;
+        if (now - ts <= NEXT_TURN_CACHE_TTL_MS) {
+          items.push({ k, t, ts });
+        }
+      }
+      for (const k of dismissedTurnKeys.values()) {
+        const ts = dismissedTurnMeta.get(k) || now;
+        if (now - ts <= NEXT_TURN_CACHE_TTL_MS) {
+          items.push({ k, d: true, ts });
+        }
+      }
+      localStorage.setItem(CACHE_STORAGE_KEY, JSON.stringify(items));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+
+  loadPredictStats();
+  loadPersistedNextTurnCache();
+
+  function rememberNextTurnCache(key, text, now = Date.now()) {
+    if (!key || !text) return;
+    if (nextTurnCache.has(key)) nextTurnCache.delete(key);
+    nextTurnCache.set(key, text);
+    nextTurnCacheMeta.set(key, now);
+    silencedTurnKeys.delete(key);
+    while (nextTurnCache.size > NEXT_TURN_CACHE_MAX) {
+      const oldest = nextTurnCache.keys().next().value;
+      if (oldest === undefined) break;
+      nextTurnCache.delete(oldest);
+      nextTurnCacheMeta.delete(oldest);
+    }
+    savePersistedNextTurnCache(now);
+  }
+
+  function rememberDismissedTurnKey(key, now = Date.now()) {
     if (!key) return;
     if (dismissedTurnKeys.has(key)) dismissedTurnKeys.delete(key);
     dismissedTurnKeys.add(key);
+    dismissedTurnMeta.set(key, now);
     nextTurnCache.delete(key);
-    if (dismissedTurnKeys.size > 200) {
+    nextTurnCacheMeta.delete(key);
+    while (dismissedTurnKeys.size > DISMISSED_CACHE_MAX) {
       const oldest = dismissedTurnKeys.values().next().value;
-      if (oldest !== undefined) dismissedTurnKeys.delete(oldest);
+      if (oldest === undefined) break;
+      dismissedTurnKeys.delete(oldest);
+      dismissedTurnMeta.delete(oldest);
+    }
+    savePersistedNextTurnCache(now);
+  }
+
+  function rememberSilencedTurnKey(key) {
+    if (!key) return;
+    if (silencedTurnKeys.has(key)) silencedTurnKeys.delete(key);
+    silencedTurnKeys.add(key);
+    if (silencedTurnKeys.size > 120) {
+      const oldest = silencedTurnKeys.values().next().value;
+      if (oldest !== undefined) silencedTurnKeys.delete(oldest);
     }
   }
 
@@ -2889,6 +5042,202 @@
 
   function clearAutoPredictCooldowns() {
     failedTurnCooldowns.clear();
+  }
+
+  // ---------- Module-level Background Enhance Task Manager (survives thread switch & surface remount) ----------
+  const enhanceTasksByThreadKey = new Map();
+  const undoHistoryByThreadKey = new Map();
+  const enhanceTaskListeners = new Set();
+  let enhanceTaskSeq = 0;
+
+  function pruneEnhanceStore(map, maxSize = ENHANCE_TASK_MAX, now = Date.now()) {
+    for (const [k, v] of map.entries()) {
+      const ts = v?.updatedAt || v?.savedAt || 0;
+      const isRunning = v?.status === "running";
+      if (!isRunning && ts > 0 && now - ts > ENHANCE_TASK_TTL_MS) {
+        map.delete(k);
+      }
+    }
+    while (map.size > maxSize) {
+      let victim = null;
+      for (const [k, v] of map.entries()) {
+        if (v?.status !== "running") {
+          victim = k;
+          break;
+        }
+      }
+      if (victim === null) {
+        victim = map.keys().next().value;
+      }
+      if (victim === undefined) break;
+      map.delete(victim);
+    }
+  }
+
+  function notifyEnhanceTaskChange(threadKey) {
+    for (const fn of [...enhanceTaskListeners]) {
+      try {
+        fn(threadKey);
+      } catch {
+        // isolate listener errors
+      }
+    }
+  }
+
+  function saveUndoSnapshotForThread(threadKey, snapshot, editorView = null, now = Date.now()) {
+    if (!threadKey || !snapshot) return;
+    if (undoHistoryByThreadKey.has(threadKey)) undoHistoryByThreadKey.delete(threadKey);
+    const viewRef = editorView && typeof WeakRef === "function" ? new WeakRef(editorView) : null;
+    undoHistoryByThreadKey.set(threadKey, {
+      text: snapshot.text,
+      refSignature: snapshot.refSignature,
+      references: snapshot.references.map((r) => ({
+        token: r.token,
+        label: r.label,
+        sourceText: r.sourceText,
+        isSecret: r.node?.type?.name === "composer-secret",
+        isInline: r.node?.isInline !== false,
+      })),
+      originalDoc: viewRef ? snapshot.originalDoc || null : null,
+      viewRef,
+      savedAt: now,
+    });
+    pruneEnhanceStore(undoHistoryByThreadKey, ENHANCE_TASK_MAX, now);
+  }
+
+  function clearUndoSnapshotForThread(threadKey) {
+    if (!threadKey) return;
+    undoHistoryByThreadKey.delete(threadKey);
+  }
+
+  // Rebind live ProseMirror atom nodes from the newly mounted editor while preserving original placeholder tokens
+  // so tokenPrefix shifts (e.g. "{{ref1}}" vs "{{t3ref1_1}}") never leak literal placeholders or duplicate chips.
+  function rebindReferencesWithOriginalTokens(originalRefsMeta = [], liveReferences = []) {
+    if (!Array.isArray(originalRefsMeta) || !originalRefsMeta.length) return [];
+    const canBindLive =
+      Array.isArray(liveReferences) && liveReferences.length === originalRefsMeta.length;
+    return originalRefsMeta.map((orig, idx) => {
+      const live = canBindLive ? liveReferences[idx] : null;
+      return {
+        token: orig.token,
+        label: orig.label || live?.label || "",
+        sourceText: orig.sourceText ?? live?.sourceText ?? "",
+        node:
+          live?.node ||
+          orig.node || {
+            type: { name: orig.isSecret ? "composer-secret" : "chip" },
+            isInline: orig.isInline !== false,
+          },
+      };
+    });
+  }
+
+  function restoreThreadUndoSnapshot(editor, undoEntry) {
+    if (!editor || !undoEntry) return false;
+    const curView = getProseMirrorView(editor);
+    const savedView = undoEntry.viewRef ? undoEntry.viewRef.deref() : undoEntry.editorView || null;
+    if (curView && savedView && curView === savedView && undoEntry.originalDoc) {
+      return restoreOriginalSnapshot(editor, undoEntry);
+    }
+    const liveSnap = extractDraftWithReferences(editor);
+    if (
+      liveSnap.references.length > 0 &&
+      liveSnap.refSignature === undoEntry.refSignature &&
+      Array.isArray(undoEntry.references) &&
+      undoEntry.references.length === liveSnap.references.length
+    ) {
+      const rebound = rebindReferencesWithOriginalTokens(undoEntry.references, liveSnap.references);
+      return writeEnhancedWithReferences(editor, undoEntry.text, rebound);
+    }
+    return replaceEditorPlainText(
+      editor,
+      materializeTokensAsText(
+        undoEntry.text || "",
+        rebindReferencesWithOriginalTokens(undoEntry.references || [], []),
+      ),
+    );
+  }
+
+  function decideEnhanceApplyAction({ task, currentThreadKey, editor, isDraftSettling = false }) {
+    if (!task) return { action: "none" };
+    if (task.status === "cancelled") return { action: "drop" };
+    if (task.status === "running") {
+      return { action: currentThreadKey === task.threadKey ? "show_loading" : "wait" };
+    }
+    if (task.status === "failed") {
+      return { action: currentThreadKey === task.threadKey ? "show_error" : "defer" };
+    }
+    if (task.status !== "ready") return { action: "none" };
+    if (currentThreadKey !== task.threadKey) return { action: "defer" };
+    if (!editor) return { action: "defer" };
+    if (isEditorEmpty(editor)) {
+      return { action: isDraftSettling ? "retry_soon" : "drop_empty" };
+    }
+    const liveSnap = extractDraftWithReferences(editor);
+    if (liveSnap.text === task.startText && liveSnap.refSignature === task.startRefSig) {
+      return { action: "auto_apply", liveSnap };
+    }
+    return { action: "show_recover_bar", liveSnap };
+  }
+
+  function getEnhanceTaskForThread(threadKey, now = Date.now()) {
+    if (!threadKey) return null;
+    pruneEnhanceStore(enhanceTasksByThreadKey, ENHANCE_TASK_MAX, now);
+    return enhanceTasksByThreadKey.get(threadKey) || null;
+  }
+
+  function cancelEnhanceTask(threadKey) {
+    const task = enhanceTasksByThreadKey.get(threadKey);
+    if (!task) return false;
+    task.status = "cancelled";
+    task.updatedAt = Date.now();
+    try {
+      task.abortController?.abort();
+    } catch {
+      // ignore
+    }
+    enhanceTasksByThreadKey.delete(threadKey);
+    notifyEnhanceTaskChange(threadKey);
+    return true;
+  }
+
+  function createBackgroundEnhanceTask({ threadKey, snapshot, execEnvId, now = Date.now() }) {
+    const prev = enhanceTasksByThreadKey.get(threadKey);
+    if (prev && prev.status === "running") {
+      prev.status = "cancelled";
+      try {
+        prev.abortController?.abort();
+      } catch {
+        // ignore
+      }
+    }
+    const task = {
+      taskId: ++enhanceTaskSeq,
+      threadKey,
+      execEnvId: execEnvId || "",
+      status: "running",
+      abortController: new AbortController(),
+      startText: snapshot.text,
+      startRefSig: snapshot.refSignature,
+      referencesMeta: snapshot.references.map((r) => ({
+        token: r.token,
+        label: r.label,
+        sourceText: r.sourceText,
+        isSecret: r.node?.type?.name === "composer-secret",
+        isInline: r.node?.isInline !== false,
+      })),
+      enhancedText: "",
+      durationMs: 0,
+      errorMessage: "",
+      canSwitchToLocal: false,
+      startedAt: now,
+      updatedAt: now,
+    };
+    if (enhanceTasksByThreadKey.has(threadKey)) enhanceTasksByThreadKey.delete(threadKey);
+    enhanceTasksByThreadKey.set(threadKey, task);
+    pruneEnhanceStore(enhanceTasksByThreadKey, ENHANCE_TASK_MAX, now);
+    notifyEnhanceTaskChange(threadKey);
+    return task;
   }
 
   function canAcceptPredictionOutsideSurface({ key, acceptKey, targetTag, targetEditable, hasDialogOpen }) {
@@ -2950,18 +5299,41 @@
 
       if (insideSurface) {
         const editor = ctrl.getEditor();
-        if (matchesAcceptKey(e, editor)) {
+        if (matchesAcceptKey(e, editor, { predictionMode: ctrl.getPredictionMode(), target })) {
           e.preventDefault();
           e.stopPropagation();
           e.stopImmediatePropagation();
           ctrl.acceptPrediction();
           return;
         }
-        if (e.key === "Escape" && !e.isComposing) {
+        // When plugin overrides T3 native suggestion with a non-Tab accept key (alt_tab / arrow_right),
+        // swallow bare Tab while plugin's next_turn ghost is visible so T3 cannot silently accept the hidden native suggestion!
+        if (
+          ALWAYS_OVERRIDE_NATIVE_SUGGESTION &&
+          ctrl.getPredictionMode() === "next_turn" &&
+          (settings.acceptKey || "tab") !== "tab" &&
+          !e.isComposing &&
+          e.key === "Tab" &&
+          !e.shiftKey &&
+          !e.metaKey &&
+          !e.ctrlKey &&
+          !e.altKey &&
+          hasNativePromptSuggestion(ctrl.surface)
+        ) {
           e.preventDefault();
           e.stopPropagation();
           e.stopImmediatePropagation();
+          return;
+        }
+        if (e.key === "Escape" && !e.isComposing) {
+          const hadNative = hasNativePromptSuggestion(ctrl.surface);
           ctrl.dismissPrediction();
+          // If T3 native suggestion sits underneath, let Escape propagate to T3 so both dismiss cleanly instead of resurrecting native suggestion!
+          if (!hadNative) {
+            e.preventDefault();
+            e.stopPropagation();
+            e.stopImmediatePropagation();
+          }
         }
         return;
       }
@@ -2975,7 +5347,7 @@
         targetEditable: Boolean(el?.isContentEditable || el?.closest?.("input, textarea, select, button, [contenteditable='true']")),
         hasDialogOpen: hasOpenModalOrPopover(),
       });
-      if (allowedOutside && matchesAcceptKey(e, null)) {
+      if (allowedOutside && matchesAcceptKey(e, null, { predictionMode: ctrl.getPredictionMode(), target: null })) {
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
@@ -2989,7 +5361,6 @@
 
   function mountOnSurface(surface) {
     if (!surface || surface.dataset.t3caMounted === "true") return;
-    // Always clean up any previous mount on this reused surface before mounting fresh listeners
     if (typeof surface.__t3caCleanup === "function") {
       surface.__t3caCleanup();
       delete surface.__t3caCleanup;
@@ -3028,7 +5399,7 @@
     const settingsBtn = document.createElement("button");
     settingsBtn.type = "button";
     settingsBtn.className = "t3ca-btn t3ca-btn-settings";
-    settingsBtn.dataset.tooltip = "助手设置 · 模型与强度";
+    settingsBtn.dataset.tooltip = "助手设置 · 环境、模型与强度";
     settingsBtn.setAttribute("aria-label", "助手设置");
     settingsBtn.dataset.t3caAnchorId = String(++anchorSeq);
     settingsBtn.innerHTML = iconSettings();
@@ -3058,6 +5429,7 @@
         </div>
         <div class="t3ca-alert-detail" data-role="alert-detail" data-expanded="false"></div>
         <div class="t3ca-alert-actions">
+          <button type="button" class="t3ca-mini-btn primary" data-role="alert-local" style="display:none">切回本机执行</button>
           <button type="button" class="t3ca-mini-btn primary" data-role="alert-switch">切换可用模型</button>
           <button type="button" class="t3ca-mini-btn" data-role="alert-expand">展开全文</button>
           <button type="button" class="t3ca-mini-btn" data-role="alert-copy">复制报错</button>
@@ -3066,15 +5438,38 @@
     `;
     surface.insertBefore(alertBox, surface.firstChild);
 
+    // Lightweight recovery bar shown only when a background enhance finished while user modified the draft
+    const recoverBar = document.createElement("div");
+    recoverBar.className = "t3ca-recover-bar";
+    recoverBar.style.display = "none";
+    recoverBar.innerHTML = `
+      <div class="t3ca-recover-info">
+        <span class="t3ca-recover-title">后台增强已完成（原草稿已变动）</span>
+        <span class="t3ca-recover-preview" data-role="recover-preview"></span>
+      </div>
+      <div class="t3ca-recover-actions">
+        <button type="button" class="t3ca-mini-btn primary" data-role="recover-apply">覆盖应用</button>
+        <button type="button" class="t3ca-mini-btn" data-role="recover-copy">复制结果</button>
+        <button type="button" class="t3ca-mini-btn" data-role="recover-dismiss">忽略</button>
+      </div>
+    `;
+    surface.insertBefore(recoverBar, alertBox.nextSibling);
+
     const alertTitleEl = alertBox.querySelector('[data-role="alert-title"]');
     const alertCodeEl = alertBox.querySelector('[data-role="alert-code"]');
     const alertDetailEl = alertBox.querySelector('[data-role="alert-detail"]');
     const alertCloseBtn = alertBox.querySelector('[data-role="alert-close"]');
+    const alertLocalBtn = alertBox.querySelector('[data-role="alert-local"]');
     const alertSwitchBtn = alertBox.querySelector('[data-role="alert-switch"]');
     const alertExpandBtn = alertBox.querySelector('[data-role="alert-expand"]');
     const alertCopyBtn = alertBox.querySelector('[data-role="alert-copy"]');
 
-    // Inline ghost overlay rendered directly inside the editor's grid cell (exact match to T3 native placeholder, ZERO extra popup bar)
+    const recoverPreviewEl = recoverBar.querySelector('[data-role="recover-preview"]');
+    const recoverApplyBtn = recoverBar.querySelector('[data-role="recover-apply"]');
+    const recoverCopyBtn = recoverBar.querySelector('[data-role="recover-copy"]');
+    const recoverDismissBtn = recoverBar.querySelector('[data-role="recover-dismiss"]');
+
+    // Inline ghost overlay rendered directly inside the editor's grid cell (exact match to T3 native placeholder)
     const inlineGhost = document.createElement("div");
     inlineGhost.className = "t3ca-inline-ghost";
     inlineGhost.setAttribute("data-t3ca-inline-ghost", "true");
@@ -3090,32 +5485,88 @@
     inlineGhostKbd.setAttribute("aria-label", "采纳预测提示");
     inlineGhost.append(inlineGhostText, inlineGhostKbd);
 
-    let enhanceAbort = null;
     let predictAbort = null;
     let predictDebounceTimer = null;
     let autoNextTurnTimer = null;
     let predictLoadingGraceTimer = null;
+    let recoverRetryTimer = null;
+    let settlingUntil = Date.now() + 450;
+    let activeRecoverTask = null;
     let currentPrediction = "";
     let currentPredictionMode = "continue"; // "continue" | "next_turn"
     let currentPredictionSource = "";
     let lastAutoFailedTurnKey = "";
     let lastNextTurnSuggestion = "";
-    let lastOriginalSnapshot = null;
-    let lastKnownHref = location.href;
+    let lastKnownThreadKey = resolveSurfaceThreadContext(surface, location.href).threadKey;
     let lastSurfaceError = "";
     let wasGenerating = isThreadGenerating(surface);
-    let wasGeneratingHref = wasGenerating ? location.href : "";
+    let wasGeneratingThreadKey = wasGenerating ? lastKnownThreadKey : "";
+    let generatingBaselineTurnKey = null;
+    let generatingBaselineThreadKey = "";
+    let waitingDomRetries = 0;
+    let isComposing = false;
+    let activeGhostHost = null;
     let lastThreadSwitchAt = 0;
     let pendingTurnEnd = false;
     let submittedBaselineTurnKey = null;
-    let submittedHref = "";
+    let submittedThreadKey = "";
     let submittedAt = 0;
     const mountAbort = new AbortController();
     const editorObservers = new Map();
     const editorScrollListeners = new WeakSet();
     let timelineObserver = null;
 
+    function getCurrentThreadContext() {
+      return resolveSurfaceThreadContext(surface, location.href);
+    }
+
+    function getCurrentThreadKey() {
+      return getCurrentThreadContext().threadKey;
+    }
+
+    function isEnhanceBusyForCurrentThread() {
+      const task = getEnhanceTaskForThread(getCurrentThreadKey());
+      return Boolean(task && task.status === "running");
+    }
+
+    function setEnhanceButtonLoading(loading) {
+      enhanceBtn.dataset.loading = loading ? "true" : "false";
+      enhanceBtn.innerHTML = loading ? iconSpinner() : iconSparkle();
+      enhanceBtn.dataset.tooltip = loading
+        ? "正在增强… 切换会话不中断 · 再次点击取消"
+        : `提示词增强 (${ENHANCE_KEY_LABEL})`;
+    }
+
+    function hideRecoverBar() {
+      activeRecoverTask = null;
+      recoverBar.style.display = "none";
+      recoverPreviewEl.textContent = "";
+    }
+
+    function showRecoverBar(task) {
+      activeRecoverTask = task;
+      const preview = materializeTokensAsText(
+        task.enhancedText,
+        (task.referencesMeta || []).map((r) => ({
+          token: r.token,
+          label: r.label,
+          sourceText: r.sourceText,
+          node: { type: { name: r.isSecret ? "composer-secret" : "chip" }, isInline: r.isInline },
+        })),
+      );
+      recoverPreviewEl.textContent = preview.replace(/\s+/g, " ").trim();
+      recoverBar.style.display = "flex";
+    }
+
     function restoreSuppressedPlaceholders() {
+      if (activeGhostHost) {
+        activeGhostHost.removeAttribute("data-t3ca-ghost-active");
+        activeGhostHost = null;
+      }
+      const activeHosts = surface.querySelectorAll('[data-t3ca-ghost-active]');
+      for (const h of activeHosts) {
+        h.removeAttribute("data-t3ca-ghost-active");
+      }
       const suppressed = surface.querySelectorAll('[data-t3ca-suppressed="true"]');
       for (const el of suppressed) {
         el.removeAttribute("data-t3ca-suppressed");
@@ -3124,6 +5575,13 @@
 
     function suppressNativePlaceholders(host) {
       if (!host) return;
+      if (activeGhostHost && activeGhostHost !== host) {
+        activeGhostHost.removeAttribute("data-t3ca-ghost-active");
+        const prevSuppressed = activeGhostHost.querySelectorAll?.('[data-t3ca-suppressed="true"]') || [];
+        for (const el of prevSuppressed) el.removeAttribute("data-t3ca-suppressed");
+      }
+      activeGhostHost = host;
+      host.setAttribute("data-t3ca-ghost-active", "next_turn");
       const placeholders = host.querySelectorAll(".text-placeholder");
       for (const el of placeholders) {
         if (el === inlineGhost || inlineGhost.contains(el)) continue;
@@ -3132,8 +5590,11 @@
     }
 
     function attachInlineGhostHost(curEditor) {
-      const host = findEditorGridHost(curEditor);
+      const host = findEditorGridHost(curEditor, surface);
       if (!host) return null;
+      if (inlineGhost.parentElement && inlineGhost.parentElement !== host) {
+        inlineGhost.parentElement.removeAttribute("data-t3ca-ghost-active");
+      }
       if (inlineGhost.parentElement !== host) {
         host.appendChild(inlineGhost);
       }
@@ -3155,8 +5616,12 @@
     function repositionContinueGhost() {
       if (!currentPrediction || currentPredictionMode !== "continue") return;
       const curEditor = getEditor(surface);
+      if (!curEditor || isComposing || readPlainEditorText(curEditor) !== currentPredictionSource) {
+        clearPrediction();
+        return;
+      }
       const host = attachInlineGhostHost(curEditor);
-      if (!curEditor || !host) {
+      if (!host) {
         inlineGhost.style.display = "none";
         return;
       }
@@ -3171,7 +5636,6 @@
         inlineGhost.style.maxWidth = `${pos.maxWidth}px`;
         inlineGhost.style.display = "block";
       } else {
-        // Fallback inside host cell if range measurement is unavailable
         inlineGhost.style.left = "0px";
         inlineGhost.style.top = "0px";
         inlineGhost.style.maxWidth = "100%";
@@ -3189,23 +5653,14 @@
       predictBtn.innerHTML = iconPredict();
     }
 
-    function cancelActiveEnhance() {
-      if (enhanceAbort) {
-        enhanceAbort.abort();
-        enhanceAbort = null;
-      }
-      enhanceBtn.dataset.loading = "false";
-      enhanceBtn.innerHTML = iconSparkle();
-      enhanceBtn.dataset.tooltip = `提示词增强 (${ENHANCE_KEY_LABEL})`;
-    }
-
     function hideErrorCard() {
       lastSurfaceError = "";
       alertBox.style.display = "none";
+      alertLocalBtn.style.display = "none";
       syncButtonIndicators();
     }
 
-    function showErrorCard(title, rawMsg) {
+    function showErrorCard(title, rawMsg, { canSwitchToLocal = false } = {}) {
       const msg = String(rawMsg || "未知错误").trim();
       lastError = msg;
       lastSurfaceError = msg;
@@ -3221,6 +5676,7 @@
       alertDetailEl.dataset.expanded = "false";
       alertExpandBtn.textContent = "展开全文";
       alertExpandBtn.style.display = msg.length > 90 ? "inline-block" : "none";
+      alertLocalBtn.style.display = canSwitchToLocal ? "inline-block" : "none";
       alertBox.style.display = "flex";
       syncButtonIndicators();
     }
@@ -3231,7 +5687,8 @@
       predictBtn.dataset.tooltip = `输入预测 · 空框猜下句 / 续写 (${keyLabel})`;
       inlineGhostKbd.textContent = settings.acceptKey === "tab" ? "⇥ Tab" : keyLabel;
 
-      const bridgeReady = !!getBridge()?.runPostProcess && !!getBridge()?.getEnvTarget?.()?.prepared;
+      const envRoute = resolveExecutionEnvironment({ sessionEnvId: getCurrentThreadContext().environmentId });
+      const bridgeReady = !!getBridge()?.runPostProcess && envRoute.ok;
       if (lastSurfaceError) {
         settingsBtn.dataset.state = "error";
       } else if (bridgeReady) {
@@ -3242,7 +5699,122 @@
     }
     syncButtonIndicators();
 
+    function syncUndoButtonForCurrentThread() {
+      const curEditor = getEditor(surface);
+      const tKey = getCurrentThreadKey();
+      const hasUndo = Boolean(undoHistoryByThreadKey.has(tKey) && curEditor && !isEditorEmpty(curEditor));
+      undoBtn.style.display = hasUndo ? "inline-flex" : "none";
+    }
+
+    function applyReadyEnhanceTask(task, liveSnap, { fromBackground = false, forceOverwrite = false } = {}) {
+      const curEditor = getEditor(surface);
+      if (!curEditor || !task) return false;
+      const tKey = task.threadKey;
+      const canRebindLive = Boolean(
+        liveSnap &&
+          liveSnap.references.length > 0 &&
+          liveSnap.refSignature === task.startRefSig &&
+          (task.referencesMeta || []).length === liveSnap.references.length,
+      );
+      const reboundRefs = rebindReferencesWithOriginalTokens(
+        task.referencesMeta || [],
+        canRebindLive ? liveSnap.references : [],
+      );
+      const curView = getProseMirrorView(curEditor);
+      if (liveSnap) {
+        saveUndoSnapshotForThread(tKey, liveSnap, curView);
+      }
+      const ok = canRebindLive
+        ? writeEnhancedWithReferences(curEditor, task.enhancedText, reboundRefs)
+        : replaceEditorPlainText(curEditor, materializeTokensAsText(task.enhancedText, reboundRefs));
+      enhanceTasksByThreadKey.delete(tKey);
+      hideRecoverBar();
+      notifyEnhanceTaskChange(tKey);
+      if (ok) {
+        syncUndoButtonForCurrentThread();
+        const refCount = canRebindLive ? liveSnap.references.length : 0;
+        const refNote = refCount ? ` · 已保留 ${refCount} 个引用` : "";
+        showToast(
+          fromBackground
+            ? `已恢复后台完成的提示词增强（${task.durationMs}ms${refNote}）`
+            : `提示词已增强（${task.durationMs}ms${refNote}）`,
+        );
+        return true;
+      }
+      clearUndoSnapshotForThread(tKey);
+      syncUndoButtonForCurrentThread();
+      showErrorCard("写回输入框失败", "无法将增强后的文本写入编辑器，请手动重试。");
+      return false;
+    }
+
+    function reconcileEnhanceStateForSurface({ settling = false, fromBackground = false } = {}) {
+      clearTimeout(recoverRetryTimer);
+      if (!surface.isConnected) return;
+      const tKey = getCurrentThreadKey();
+      const curEditor = getEditor(surface);
+      const task = getEnhanceTaskForThread(tKey);
+
+      if (!task) {
+        setEnhanceButtonLoading(false);
+        hideRecoverBar();
+        syncUndoButtonForCurrentThread();
+        return;
+      }
+
+      const now = Date.now();
+      const effectiveSettling = settling || now < settlingUntil;
+      const decision = decideEnhanceApplyAction({
+        task,
+        currentThreadKey: tKey,
+        editor: curEditor,
+        isDraftSettling: effectiveSettling,
+      });
+
+      if (decision.action === "show_loading") {
+        setEnhanceButtonLoading(true);
+        hideRecoverBar();
+        return;
+      }
+      setEnhanceButtonLoading(false);
+
+      if (decision.action === "auto_apply") {
+        applyReadyEnhanceTask(task, decision.liveSnap, { fromBackground });
+        return;
+      }
+      if (decision.action === "show_recover_bar") {
+        showRecoverBar(task);
+        syncUndoButtonForCurrentThread();
+        return;
+      }
+      if (decision.action === "retry_soon") {
+        // After switching threads, T3's ProseMirror editor may hydrate persisted draft over 50-450ms;
+        // keep polling until settlingUntil expires so external visibility/task events never drop the ready task prematurely.
+        const remaining = Math.max(0, settlingUntil - now);
+        const delay = remaining > 120 ? 120 : Math.max(40, remaining + 10);
+        recoverRetryTimer = setTimeout(() => {
+          reconcileEnhanceStateForSurface({ settling: false, fromBackground: true });
+        }, delay);
+        return;
+      }
+      if (decision.action === "drop_empty" || decision.action === "drop") {
+        enhanceTasksByThreadKey.delete(tKey);
+        hideRecoverBar();
+        syncUndoButtonForCurrentThread();
+        return;
+      }
+      if (decision.action === "show_error") {
+        const msg = task.errorMessage || "提示词增强失败";
+        const canLocal = Boolean(task.canSwitchToLocal);
+        enhanceTasksByThreadKey.delete(tKey);
+        hideRecoverBar();
+        showErrorCard("提示词增强失败", msg, { canSwitchToLocal: canLocal });
+      }
+    }
+
     function onSettingsUpdated(meta = {}) {
+      if (meta.modelChanged) {
+        hideErrorCard();
+      }
       syncButtonIndicators();
       if (!settings.autoPredictNextTurn) {
         clearTimeout(autoNextTurnTimer);
@@ -3264,6 +5836,7 @@
         const curTurnKey = getLatestAssistantTurnKey(surface, location.href);
         if (curTurnKey && curTurnKey === lastAutoFailedTurnKey) {
           dismissedTurnKeys.delete(curTurnKey);
+          silencedTurnKeys.delete(curTurnKey);
           lastAutoFailedTurnKey = "";
           pendingTurnEnd = true;
           scheduleAutoNextTurnPredict(300);
@@ -3272,7 +5845,7 @@
     }
 
     function clearUndoState() {
-      lastOriginalSnapshot = null;
+      clearUndoSnapshotForThread(getCurrentThreadKey());
       undoBtn.style.display = "none";
     }
 
@@ -3292,72 +5865,135 @@
       if (currentPrediction && currentPredictionMode === "next_turn") {
         const curTurnKey = getLatestAssistantTurnKey(surface, location.href);
         if (curTurnKey) rememberDismissedTurnKey(curTurnKey);
+        rememberRejectedSuggestion(getCurrentThreadKey(), currentPrediction);
+        recordPredictStat("dismissed");
       }
       pendingTurnEnd = false;
       clearPrediction();
     }
 
     function restoreCachedNextTurnIfAvailable() {
-      if (!settings.autoPredictNextTurn || !surface.isConnected) return false;
-      if (isThreadGenerating(surface) || enhanceAbort || predictAbort) return false;
-      if (hasNativePromptSuggestion(surface)) {
+      if (!settings.autoPredictNextTurn || !surface.isConnected || isComposing) return false;
+      const tState = resolveThreadStateForSurface(surface, location.href);
+      if (isThreadGenerating(surface) || isThreadStateRunning(tState) || isEnhanceBusyForCurrentThread() || predictAbort) {
+        return false;
+      }
+      if (!ALWAYS_OVERRIDE_NATIVE_SUGGESTION && hasNativePromptSuggestion(surface)) {
         if (currentPrediction && currentPredictionMode === "next_turn") clearPrediction();
+        recordAutoPredictDiag(getCurrentThreadKey(), { status: "native_takeover" });
         return false;
       }
       const curEditor = getEditor(surface);
       if (!curEditor || !isEditorEmpty(curEditor)) return false;
       const turnKey = getLatestAssistantTurnKey(surface, location.href);
-      if (!turnKey || dismissedTurnKeys.has(turnKey)) return false;
+      const curThreadKey = getCurrentThreadKey();
+      const activeBaseline = generatingBaselineThreadKey === curThreadKey ? generatingBaselineTurnKey : null;
+      if (!isNewAssistantTurnReady({ turnKey, baselineTurnKey: activeBaseline, latestRun: tState?.latestRun, surface })) {
+        return false;
+      }
+      if (!turnKey || dismissedTurnKeys.has(turnKey) || silencedTurnKeys.has(turnKey)) return false;
       const cached = nextTurnCache.get(turnKey);
       if (!cached) return false;
+      const overrodeNative = hasNativePromptSuggestion(surface);
       if (currentPrediction === cached && currentPredictionMode === "next_turn" && inlineGhost.style.display !== "none") {
         const host = attachInlineGhostHost(curEditor);
         suppressNativePlaceholders(host);
         return true;
       }
-      showPrediction(cached, "next_turn", "", { focusEditor: false });
-      return true;
+      const shown = showPrediction(cached, "next_turn", "", { focusEditor: false, countStat: false });
+      if (shown) {
+        recordAutoPredictDiag(curThreadKey, { status: "cached", text: cached, overrodeNative });
+      }
+      return shown;
     }
 
     function syncComposerEmptyState() {
       const curEditor = getEditor(surface);
-      if (location.href !== lastKnownHref) {
-        lastKnownHref = location.href;
+      attachEditorObserver(curEditor);
+      const curThreadKey = getCurrentThreadKey();
+      if (curThreadKey !== lastKnownThreadKey) {
+        lastKnownThreadKey = curThreadKey;
         lastThreadSwitchAt = Date.now();
+        settlingUntil = Date.now() + 450;
         clearTimeout(autoNextTurnTimer);
         clearTimeout(predictDebounceTimer);
         cancelActivePredict();
-        cancelActiveEnhance();
+        // CRITICAL: Never abort background enhance tasks on thread switch — only reconcile UI for the newly active thread!
         wasGenerating = false;
-        wasGeneratingHref = "";
+        wasGeneratingThreadKey = "";
+        generatingBaselineTurnKey = null;
+        generatingBaselineThreadKey = "";
+        waitingDomRetries = 0;
+        isComposing = false;
         pendingTurnEnd = false;
         submittedBaselineTurnKey = null;
-        submittedHref = "";
+        submittedThreadKey = "";
         submittedAt = 0;
         lastAutoFailedTurnKey = "";
-        clearUndoState();
+        lastError = "";
         clearPrediction();
         hideErrorCard();
+        hideRecoverBar();
         lastNextTurnSuggestion = "";
-        restoreCachedNextTurnIfAvailable();
+        reconcileEnhanceStateForSurface({ settling: true, fromBackground: true });
+        const restored = restoreCachedNextTurnIfAvailable();
+        // Fix thread-switch race: ChatView hook may have reported a fresh completed run BEFORE syncComposerEmptyState
+        // observed the threadKey change; re-check fresh run state on the newly entered thread so it is never dropped!
+        if (!restored && settings.autoPredictNextTurn) {
+          const nextState = resolveThreadStateForSurface(surface, location.href);
+          if (isThreadGenerating(surface) || isThreadStateRunning(nextState)) {
+            wasGenerating = true;
+            wasGeneratingThreadKey = curThreadKey;
+          } else if (nextState && isFreshCompletedRun(nextState.latestRun)) {
+            pendingTurnEnd = true;
+            scheduleAutoNextTurnPredict(480);
+          }
+        }
+        syncButtonIndicators();
+        if (activePopoverRefresh && activePopoverAnchor === settingsBtn) {
+          activePopoverRefresh();
+        }
         return;
       }
       if (!curEditor || isEditorEmpty(curEditor)) {
-        if (lastOriginalSnapshot !== null || undoBtn.style.display !== "none") {
+        if (undoBtn.style.display !== "none") {
           clearUndoState();
         }
         if (currentPrediction && currentPredictionMode === "continue") {
           clearPrediction();
         } else if (currentPrediction && currentPredictionMode === "next_turn") {
-          const host = attachInlineGhostHost(curEditor);
-          suppressNativePlaceholders(host);
+          if (isComposing) {
+            clearPrediction();
+          } else {
+            const host = attachInlineGhostHost(curEditor);
+            suppressNativePlaceholders(host);
+          }
+        }
+      } else {
+        // Editor now has non-empty content (typing, IME, paste, chip insertion, draft hydration, or background enhance):
+        // IMMEDIATELY clear any next_turn ghost or stale continue ghost to prevent grid-cell text overlap!
+        if (currentPrediction) {
+          if (currentPredictionMode === "next_turn" || readPlainEditorText(curEditor) !== currentPredictionSource) {
+            clearPrediction();
+          }
+        }
+        // Editor hydrated with content (e.g. shortly after returning to a thread): restore undo button & ready enhance task immediately
+        syncUndoButtonForCurrentThread();
+        const pendingTask = getEnhanceTaskForThread(curThreadKey);
+        if (pendingTask && pendingTask.status === "ready" && !activeRecoverTask) {
+          reconcileEnhanceStateForSurface({ settling: false, fromBackground: true });
         }
       }
     }
 
-    function showPrediction(pred, mode, sourceDraft, { focusEditor = true, lastUserMessage = "" } = {}) {
+    function showPrediction(
+      pred,
+      mode,
+      sourceDraft,
+      { focusEditor = true, lastUserMessage = "", userLanguage = "unknown", countStat = true } = {},
+    ) {
       clearTimeout(predictLoadingGraceTimer);
-      const cleaned = parsePredictedIntent(pred, { mode, lastUserMessage });
+      const cleaned = parsePredictedIntent(pred, { mode, lastUserMessage, userLanguage });
       if (!cleaned) {
         clearPrediction();
         return false;
@@ -3377,8 +6013,12 @@
       }
 
       const curEditor = getEditor(surface);
+      if (!curEditor || isComposing || (mode === "next_turn" && !isEditorEmpty(curEditor))) {
+        clearPrediction();
+        return false;
+      }
       const host = attachInlineGhostHost(curEditor);
-      if (!curEditor || !host) {
+      if (!host) {
         clearPrediction();
         return false;
       }
@@ -3396,12 +6036,12 @@
         inlineGhost.style.top = "";
         inlineGhost.style.maxWidth = "";
         inlineGhost.style.display = "block";
+        if (countStat) recordPredictStat("shown");
       } else {
         restoreSuppressedPlaceholders();
         repositionContinueGhost();
       }
 
-      // Only pull focus back to editor on explicit manual click so auto next-turn never hijacks scroll/selection
       if (focusEditor) {
         curEditor.focus({ preventScroll: true });
       }
@@ -3412,8 +6052,10 @@
       if (!currentPrediction) return false;
       const curEditor = getEditor(surface);
       if (!curEditor) return false;
-      if (currentPredictionMode === "next_turn" && isEditorEmpty(curEditor)) {
+      const wasNextTurn = currentPredictionMode === "next_turn";
+      if (wasNextTurn && isEditorEmpty(curEditor)) {
         const ok = replaceEditorPlainText(curEditor, currentPrediction);
+        if (ok) recordPredictStat("accepted");
         clearPrediction();
         return ok;
       }
@@ -3424,20 +6066,23 @@
         /^[A-Za-z0-9]/.test(currentPrediction);
       const insertion = (needsSpace ? " " : "") + currentPrediction;
       const ok = appendEditorText(curEditor, insertion);
+      if (ok && wasNextTurn) recordPredictStat("accepted");
       clearPrediction();
       return ok;
     }
 
     async function runEnhance() {
-      if (enhanceAbort) {
-        cancelActiveEnhance();
+      const tKey = getCurrentThreadKey();
+      const existing = getEnhanceTaskForThread(tKey);
+      if (existing && existing.status === "running") {
+        cancelEnhanceTask(tKey);
+        setEnhanceButtonLoading(false);
+        showToast("已取消当前会话的提示词增强");
         return;
       }
 
       const curEditor = getEditor(surface);
       const snapshot = extractDraftWithReferences(curEditor);
-      const startHref = location.href;
-      const startText = snapshot.text;
       const rawText = snapshot.text.trim();
       if (!rawText) {
         showToast("请先输入一些提示词草稿");
@@ -3453,11 +6098,19 @@
       cancelActivePredict();
       clearPrediction();
       hideErrorCard();
-      const ctrl = new AbortController();
-      enhanceAbort = ctrl;
-      enhanceBtn.dataset.loading = "true";
-      enhanceBtn.innerHTML = iconSpinner();
-      enhanceBtn.dataset.tooltip = "正在增强… 再次点击取消";
+      hideRecoverBar();
+
+      const envRoute = resolveExecutionEnvironment({ sessionEnvId: getCurrentThreadContext().environmentId });
+      if (!envRoute.ok) {
+        showErrorCard("提示词增强失败", envRoute.error, { canSwitchToLocal: envRoute.canSwitchToLocal });
+        return;
+      }
+      const task = createBackgroundEnhanceTask({
+        threadKey: tKey,
+        snapshot,
+        execEnvId: envRoute.environmentId || "",
+      });
+      setEnhanceButtonLoading(true);
 
       const draftBounded =
         rawText.length > MAX_DRAFT_CHARS ? `${rawText.slice(0, MAX_DRAFT_CHARS - 3)}...` : rawText;
@@ -3474,53 +6127,44 @@
         customPrompt: settings.customEnhancePrompt,
       });
 
+      const startedAt = performance.now();
       try {
         const rawOut = await invokeT3Model({
           surface,
           text: draftBounded,
           instruction,
-          signal: ctrl.signal,
+          signal: task.abortController.signal,
+          purpose: "enhance",
+          execEnvId: task.execEnvId,
         });
-        if (ctrl.signal.aborted) return;
+        if (task.status === "cancelled" || task.abortController.signal.aborted) return;
         const enhanced = parseEnhancedPrompt(rawOut, draftBounded);
         if (!enhanced) {
-          showErrorCard("提示词增强失败", "模型返回为空或无效，已保留原草稿。");
+          task.status = "failed";
+          task.errorMessage = "模型返回为空或无效，已保留原草稿。";
+          task.updatedAt = Date.now();
+          notifyEnhanceTaskChange(tKey);
           return;
         }
-        const latestEditor = getEditor(surface);
-        if (
-          !shouldApplyEnhanceResult({
-            startHref,
-            currentHref: location.href,
-            startText,
-            startRefSig: snapshot.refSignature,
-            editor: latestEditor,
-          })
-        ) {
-          if (location.href === startHref && !isEditorEmpty(latestEditor)) {
-            showToast("草稿已修改，已取消自动覆写");
-          }
-          return;
-        }
-        lastOriginalSnapshot = snapshot;
-        const ok = writeEnhancedWithReferences(latestEditor, enhanced, snapshot.references);
-        if (ok) {
-          undoBtn.style.display = "inline-flex";
-          const refNote = snapshot.references.length ? ` · 已保留 ${snapshot.references.length} 个引用` : "";
-          showToast(`提示词已增强（${lastDurationMs}ms${refNote}）`);
-        } else {
-          clearUndoState();
-          showErrorCard("写回输入框失败", "无法将增强后的文本写入编辑器，请手动重试。");
+        task.status = "ready";
+        task.enhancedText = enhanced;
+        task.durationMs = Math.round(performance.now() - startedAt);
+        task.updatedAt = Date.now();
+
+        const hasLiveSurface = [...mountedControllers].some(
+          (c) => c.surface.isConnected && c.getThreadKey() === tKey,
+        );
+        notifyEnhanceTaskChange(tKey);
+        if (!hasLiveSurface) {
+          showToast("后台会话的提示词增强已完成，切回即可恢复");
         }
       } catch (err) {
-        if (ctrl.signal.aborted) return;
-        showErrorCard("提示词增强失败", err?.message || String(err));
-      } finally {
-        if (enhanceAbort === ctrl) enhanceAbort = null;
-        enhanceBtn.dataset.loading = "false";
-        enhanceBtn.innerHTML = iconSparkle();
-        enhanceBtn.dataset.tooltip = `提示词增强 (${ENHANCE_KEY_LABEL})`;
-        syncButtonIndicators();
+        if (task.status === "cancelled" || task.abortController.signal.aborted) return;
+        task.status = "failed";
+        task.errorMessage = err?.message || String(err);
+        task.canSwitchToLocal = Boolean(err?.canSwitchToLocal);
+        task.updatedAt = Date.now();
+        notifyEnhanceTaskChange(tKey);
       }
     }
 
@@ -3529,14 +6173,22 @@
       cancelActivePredict();
       const curEditor = getEditor(surface);
       if (!curEditor) return;
-      const startHref = location.href;
+      const startThreadKey = getCurrentThreadKey();
       const raw = readPlainEditorText(curEditor);
       const trimmed = raw.trim();
 
       const isNextTurn = isEditorEmpty(curEditor);
       if (isNextTurn && !manual && !allowAutoNextTurn) return;
+      const threadState = resolveThreadStateForSurface(surface, location.href);
       if (isNextTurn && allowAutoNextTurn && !manual) {
-        if (isThreadGenerating(surface) || hasNativePromptSuggestion(surface)) return;
+        if (
+          isComposing ||
+          isThreadGenerating(surface) ||
+          isThreadStateRunning(threadState) ||
+          (!ALWAYS_OVERRIDE_NATIVE_SUGGESTION && hasNativePromptSuggestion(surface))
+        ) {
+          return;
+        }
       }
       if (!isNextTurn && trimmed.length < (manual ? 2 : 6)) {
         if (manual) showToast("请先输入至少几个字，或清空输入框预测下一句");
@@ -3548,22 +6200,35 @@
         return;
       }
 
-      const recentConversation =
-        isNextTurn || settings.includeContext
-          ? collectRecentConversation(surface, isNextTurn ? MAX_INTENT_CONTEXT_CHARS : MAX_CONTEXT_CHARS)
-          : "";
-      if (isNextTurn && !recentConversation) {
-        if (manual) showToast("当前会话还没有对话历史，先输入几个字试试续写");
-        return;
+      let nextTurnCtx = null;
+      let recentConversation = "";
+      if (isNextTurn) {
+        nextTurnCtx = collectNextTurnContext(surface, MAX_INTENT_CONTEXT_CHARS, threadState);
+        recentConversation = nextTurnCtx.recentConversation;
+        if (!recentConversation) {
+          if (manual) showToast("当前会话还没有对话历史，先输入几个字试试续写");
+          return;
+        }
+        if (!manual && nextTurnCtx.signals?.isErrorOrAborted) {
+          const errTurnKey = turnKey || getLatestAssistantTurnKey(surface, location.href);
+          if (errTurnKey) rememberSilencedTurnKey(errTurnKey);
+          pendingTurnEnd = false;
+          recordAutoPredictDiag(startThreadKey, { status: "skipped_error_turn" });
+          return;
+        }
+      } else if (settings.includeContext) {
+        recentConversation = collectRecentConversation(surface, MAX_CONTEXT_CHARS);
       }
 
-      const effectiveTurnKey = turnKey || (isNextTurn ? getLatestAssistantTurnKey(surface, startHref) : "");
-      const lastUserMessage = isNextTurn ? collectLastUserMessage(surface) : "";
+      const effectiveTurnKey = turnKey || (isNextTurn ? getLatestAssistantTurnKey(surface, location.href) : "");
+      const lastUserMessage = isNextTurn ? nextTurnCtx?.lastUserMessage || collectLastUserMessage(surface) : "";
+      const userLanguage = isNextTurn ? nextTurnCtx?.userLanguage || "unknown" : "unknown";
 
       if (manual) {
         hideErrorCard();
         if (effectiveTurnKey) {
           dismissedTurnKeys.delete(effectiveTurnKey);
+          silencedTurnKeys.delete(effectiveTurnKey);
           failedTurnCooldowns.delete(effectiveTurnKey);
         }
       }
@@ -3571,21 +6236,32 @@
       const workspaceHints = settings.includeContext ? collectWorkspaceHints(surface) : "";
       const instruction = buildPredictInstruction({
         mode: isNextTurn ? "next_turn" : "continue",
+        originalGoal: nextTurnCtx?.originalGoal || "",
         recentConversation,
+        endingCue: nextTurnCtx?.endingCue || "",
+        userLanguage,
+        turnSignals: nextTurnCtx?.signals?.summary || [],
         workspaceHints,
         previousSuggestion: isNextTurn && manual ? lastNextTurnSuggestion : "",
+        rejectedSuggestions: isNextTurn ? rejectedSuggestionsByThread.get(startThreadKey) || [] : [],
       });
 
       const ctrl = new AbortController();
       predictAbort = ctrl;
+      const predictStartedAt = performance.now();
       if (manual) {
         predictBtn.dataset.loading = "true";
         predictBtn.innerHTML = iconSpinner();
       } else if (isNextTurn) {
         currentPredictionMode = "next_turn";
-        // Quiet toolbar-only spinner after grace period — never pop up an extra bar outside the composer
+        recordAutoPredictDiag(startThreadKey, { status: "running" });
         predictLoadingGraceTimer = setTimeout(() => {
-          if (predictAbort === ctrl && !ctrl.signal.aborted && surface.isConnected && location.href === startHref) {
+          if (
+            predictAbort === ctrl &&
+            !ctrl.signal.aborted &&
+            surface.isConnected &&
+            getCurrentThreadKey() === startThreadKey
+          ) {
             predictBtn.dataset.loading = "true";
             predictBtn.innerHTML = iconSpinner();
           }
@@ -3595,19 +6271,25 @@
       try {
         const rawOut = await invokeT3Model({
           surface,
-          text: isNextTurn ? "（预测用户下一条追问）" : raw,
+          text: isNextTurn ? PREDICT_NEXT_TURN_TRIGGER : raw,
           instruction,
           signal: ctrl.signal,
+          purpose: "predict",
         });
         clearTimeout(predictLoadingGraceTimer);
         if (ctrl.signal.aborted) return;
-        if (!surface.isConnected || location.href !== startHref) return;
+        if (!surface.isConnected || getCurrentThreadKey() !== startThreadKey) return;
         const latestEditor = getEditor(surface);
         if (!latestEditor) return;
         if (isNextTurn) {
-          if (!isEditorEmpty(latestEditor)) return;
+          if (isComposing || !isEditorEmpty(latestEditor)) return;
           if (!manual) {
-            if (!settings.autoPredictNextTurn || isThreadGenerating(surface) || hasNativePromptSuggestion(surface)) {
+            if (
+              !settings.autoPredictNextTurn ||
+              isThreadGenerating(surface) ||
+              isThreadStateRunning(resolveThreadStateForSurface(surface, location.href)) ||
+              (!ALWAYS_OVERRIDE_NATIVE_SUGGESTION && hasNativePromptSuggestion(surface))
+            ) {
               return;
             }
             if (effectiveTurnKey && getLatestAssistantTurnKey(surface, location.href) !== effectiveTurnKey) {
@@ -3618,33 +6300,78 @@
           return;
         }
 
-        const parsed = parsePredictedIntent(rawOut, {
+        const classified = classifyPredictedIntent(rawOut, {
           mode: isNextTurn ? "next_turn" : "continue",
           lastUserMessage,
+          userLanguage,
         });
-        if (parsed) {
-          const shown = showPrediction(parsed, isNextTurn ? "next_turn" : "continue", raw, {
+        const predictDurationMs = Math.round(performance.now() - predictStartedAt);
+        if (classified.text) {
+          const overrodeNative = isNextTurn && hasNativePromptSuggestion(surface);
+          const shown = showPrediction(classified.text, isNextTurn ? "next_turn" : "continue", raw, {
             focusEditor: manual,
             lastUserMessage,
+            userLanguage,
+            countStat: true,
           });
           if (shown && isNextTurn && effectiveTurnKey) {
-            rememberNextTurnCache(effectiveTurnKey, parsed);
+            rememberNextTurnCache(effectiveTurnKey, classified.text);
             failedTurnCooldowns.delete(effectiveTurnKey);
             lastAutoFailedTurnKey = "";
             pendingTurnEnd = false;
+            recordAutoPredictDiag(startThreadKey, {
+              status: "predicted",
+              text: classified.text,
+              durationMs: predictDurationMs,
+              overrodeNative,
+            });
           }
-        } else if (isNextTurn && !manual && effectiveTurnKey) {
-          markAutoPredictFailed(effectiveTurnKey);
+        } else if (classified.reason === "trigger_echo" && isNextTurn && !manual) {
+          if (effectiveTurnKey) rememberSilencedTurnKey(effectiveTurnKey);
           pendingTurnEnd = false;
+          recordAutoPredictDiag(startThreadKey, {
+            status: "filtered",
+            reason: "trigger_echo",
+            rawSample: String(rawOut || "").trim(),
+          });
+          console.info("[T3CA] 自动预测被过滤（模型回吐触发词）:", String(rawOut || "").trim());
+        } else if (classified.silenced && isNextTurn && !manual) {
+          // Intentional SILENCE: stay quiet cleanly without red dot or error cooldown
+          if (effectiveTurnKey) rememberSilencedTurnKey(effectiveTurnKey);
+          pendingTurnEnd = false;
+          recordAutoPredictDiag(startThreadKey, { status: "silenced" });
+        } else if (isNextTurn && !manual && effectiveTurnKey) {
+          // Model returned low-quality/filtered output for this turn: silence this turn so 5-min hookFresh doesn't re-burn quota
+          rememberSilencedTurnKey(effectiveTurnKey);
+          pendingTurnEnd = false;
+          recordAutoPredictDiag(startThreadKey, {
+            status: "filtered",
+            reason: classified.reason || "filtered",
+            rawSample: String(rawOut || "").trim(),
+          });
+          console.info(`[T3CA] 自动预测被规则过滤 (${classified.reason || "filtered"}):`, String(rawOut || "").trim());
         } else if (manual) {
+          if (isNextTurn) {
+            recordAutoPredictDiag(startThreadKey, {
+              status: classified.silenced && classified.reason !== "trigger_echo" ? "silenced" : "filtered",
+              reason: classified.reason || "empty",
+              rawSample: String(rawOut || "").trim(),
+            });
+          }
           showToast(isNextTurn ? "暂无合适的下一句预测" : "当前内容较完整，暂无续写建议");
         }
       } catch (err) {
         clearTimeout(predictLoadingGraceTimer);
         if (ctrl.signal.aborted) return;
-        if (!surface.isConnected || location.href !== startHref) return;
+        if (!surface.isConnected || getCurrentThreadKey() !== startThreadKey) return;
         if (manual) {
-          showErrorCard("输入预测失败", err?.message || String(err));
+          const msg = String(err?.message || err || "输入预测失败").trim();
+          if (isNextTurn) {
+            recordAutoPredictDiag(startThreadKey, { status: "error", error: msg });
+          }
+          showErrorCard("输入预测失败", msg, {
+            canSwitchToLocal: Boolean(err?.canSwitchToLocal),
+          });
         } else if (isNextTurn) {
           const msg = String(err?.message || err || "自动预测失败").trim();
           lastError = msg;
@@ -3654,6 +6381,7 @@
             lastAutoFailedTurnKey = effectiveTurnKey;
           }
           pendingTurnEnd = false;
+          recordAutoPredictDiag(startThreadKey, { status: "error", error: msg });
           console.warn("[T3CA] 自动预测下一句失败:", msg);
         }
       } finally {
@@ -3672,28 +6400,99 @@
         cleanupMount();
         return;
       }
-      if (hasNativePromptSuggestion(surface)) {
-        if (currentPrediction && currentPredictionMode === "next_turn") clearPrediction();
+      const curThreadKey = getCurrentThreadKey();
+      if (!settings.autoPredictNextTurn) {
+        if (hasNativePromptSuggestion(surface)) {
+          recordAutoPredictDiag(curThreadKey, { status: "native_takeover", detail: "自动预测已关闭" });
+        }
         return;
       }
+      if (!ALWAYS_OVERRIDE_NATIVE_SUGGESTION && hasNativePromptSuggestion(surface)) {
+        if (currentPrediction && currentPredictionMode === "next_turn") clearPrediction();
+        recordAutoPredictDiag(curThreadKey, { status: "native_takeover" });
+        return;
+      }
+      if (isComposing) return;
+
+      const tState = resolveThreadStateForSurface(surface, location.href);
+      const turnKey = getLatestAssistantTurnKey(surface, location.href);
+      const activeBaseline = generatingBaselineThreadKey === curThreadKey ? generatingBaselineTurnKey : null;
+      const hookJustFinished = Boolean(tState && !isThreadStateRunning(tState) && isFreshCompletedRun(tState.latestRun));
+      const expectingNewDom = Boolean((pendingTurnEnd || hookJustFinished) && (activeBaseline !== null || hookJustFinished));
+
+      // Guard against hook-vs-DOM lag (including T3 0.1.18 where latestRun.assistantMessageId is always null):
+      // wait until the new assistant message DOM has mounted (turnKey !== pre-run baselineTurnKey) before consuming pendingTurnEnd!
+      if (
+        expectingNewDom &&
+        !isThreadGenerating(surface) &&
+        !isThreadStateRunning(tState) &&
+        !isNewAssistantTurnReady({ turnKey, baselineTurnKey: activeBaseline, latestRun: tState?.latestRun, surface })
+      ) {
+        if (waitingDomRetries < WAITING_DOM_MAX_RETRIES) {
+          waitingDomRetries += 1;
+          recordAutoPredictDiag(curThreadKey, { status: "waiting_dom" });
+          scheduleAutoNextTurnPredict(250);
+          return;
+        }
+        // Bounded recovery after ~3s: clear stale baseline (e.g. if a streaming turn was captured mid-flight)
+        // and fall through to evaluate the current turnKey instead of leaving diagnostics stuck in waiting_dom.
+        generatingBaselineTurnKey = null;
+        generatingBaselineThreadKey = "";
+        waitingDomRetries = 0;
+        if (!turnKey) {
+          pendingTurnEnd = false;
+          recordAutoPredictDiag(curThreadKey, { status: "idle" });
+          return;
+        }
+      }
+
+      if (activeBaseline !== null && isNewAssistantTurnReady({ turnKey, baselineTurnKey: activeBaseline, latestRun: tState?.latestRun, surface })) {
+        generatingBaselineTurnKey = null;
+        generatingBaselineThreadKey = "";
+        waitingDomRetries = 0;
+      }
+
       if (restoreCachedNextTurnIfAvailable()) {
         pendingTurnEnd = false;
         return;
       }
-      const bridgeReady = !!getBridge()?.runPostProcess && !!getBridge()?.getEnvTarget?.()?.prepared;
-      if (!bridgeReady) return;
+      const envRoute = resolveExecutionEnvironment({ sessionEnvId: getCurrentThreadContext().environmentId });
+      const bridgeReady = !!getBridge()?.runPostProcess && envRoute.ok;
+      if (!bridgeReady) {
+        if (!envRoute.ok && envRoute.error) {
+          recordAutoPredictDiag(curThreadKey, { status: "error", error: envRoute.error });
+        }
+        return;
+      }
       const curEditor = getEditor(surface);
-      const turnKey = getLatestAssistantTurnKey(surface, location.href);
+      const signals = detectTurnSignals(surface, tState);
+      const hookFresh = Boolean(
+        hookJustFinished &&
+          isNewAssistantTurnReady({
+            turnKey,
+            baselineTurnKey: generatingBaselineThreadKey === curThreadKey ? generatingBaselineTurnKey : null,
+            latestRun: tState?.latestRun,
+            surface,
+          }),
+      );
+      if (signals.isErrorOrAborted && (pendingTurnEnd || hookFresh)) {
+        pendingTurnEnd = false;
+        if (turnKey) rememberSilencedTurnKey(turnKey);
+        recordAutoPredictDiag(curThreadKey, { status: "skipped_error_turn" });
+        return;
+      }
       const ok = shouldAutoPredictNextTurn({
         enabled: settings.autoPredictNextTurn,
         visibilityState: document.visibilityState,
-        isGenerating: isThreadGenerating(surface),
-        isBusy: Boolean(enhanceAbort || predictAbort),
-        hasNativeSuggestion: hasNativePromptSuggestion(surface),
+        isGenerating: isThreadGenerating(surface) || isThreadStateRunning(tState),
+        isBusy: Boolean(isEnhanceBusyForCurrentThread() || predictAbort),
+        hasNativeSuggestion: !ALWAYS_OVERRIDE_NATIVE_SUGGESTION && hasNativePromptSuggestion(surface),
+        isErrorOrAborted: signals.isErrorOrAborted,
         requireFreshTurnEnd: true,
-        hasFreshTurnEnd: pendingTurnEnd,
+        hasFreshTurnEnd: pendingTurnEnd || hookFresh,
         editor: curEditor,
         turnKey,
+        silencedKeys: silencedTurnKeys,
         dismissedKeys: dismissedTurnKeys,
         cachedPredictions: nextTurnCache,
         failedCooldowns: failedTurnCooldowns,
@@ -3710,14 +6509,72 @@
       }, delayMs);
     }
 
+    const onEnhanceTaskUpdated = (changedThreadKey) => {
+      if (!surface.isConnected) return;
+      if (changedThreadKey !== getCurrentThreadKey()) return;
+      reconcileEnhanceStateForSurface({ settling: false, fromBackground: false });
+    };
+    enhanceTaskListeners.add(onEnhanceTaskUpdated);
+
+    const onThreadStateUpdated = (snap) => {
+      if (!surface.isConnected) return;
+      const ctx = getCurrentThreadContext();
+      if (!ctx.threadId || snap.threadId !== ctx.threadId) return;
+      if (isThreadStateRunning(snap)) {
+        if (!wasGenerating || wasGeneratingThreadKey !== ctx.threadKey) {
+          // Only record baseline when timeline does NOT already show a working row (otherwise a mid-stream new
+          // assistant bubble could already be mounted and capturing its own ID would self-lock the baseline!)
+          const scope =
+            surface.closest("[data-side-chat-pane]") ||
+            surface.closest("[data-chat-column]") ||
+            surface.closest("main");
+          const alreadyStreamingDom = Boolean(scope?.querySelector?.('[data-timeline-row-kind="working"]'));
+          if (generatingBaselineThreadKey !== ctx.threadKey && !alreadyStreamingDom) {
+            generatingBaselineTurnKey = getLatestAssistantTurnKey(surface, location.href) || "__none__";
+            generatingBaselineThreadKey = ctx.threadKey;
+          }
+          waitingDomRetries = 0;
+        }
+        wasGenerating = true;
+        wasGeneratingThreadKey = ctx.threadKey;
+        pendingTurnEnd = false;
+        clearTimeout(autoNextTurnTimer);
+        cancelActivePredict();
+        if (currentPredictionMode === "next_turn" && currentPrediction) clearPrediction();
+        return;
+      }
+      const st = String(snap.latestRun?.status || "").toLowerCase();
+      if (st && NON_COMPLETED_TERMINAL_STATUSES.has(st)) {
+        wasGenerating = false;
+        wasGeneratingThreadKey = "";
+        generatingBaselineTurnKey = null;
+        generatingBaselineThreadKey = "";
+        waitingDomRetries = 0;
+        pendingTurnEnd = false;
+        clearTimeout(autoNextTurnTimer);
+        recordAutoPredictDiag(ctx.threadKey, { status: "skipped_error_turn" });
+        return;
+      }
+      if (isFreshCompletedRun(snap.latestRun)) {
+        wasGenerating = false;
+        wasGeneratingThreadKey = "";
+        pendingTurnEnd = true;
+        scheduleAutoNextTurnPredict(380);
+      }
+    };
+    threadStateListeners.add(onThreadStateUpdated);
+
     const controllerRecord = {
       surface,
       getEditor: () => getEditor(surface),
+      getThreadKey: getCurrentThreadKey,
+      getPredictionMode: () => currentPredictionMode,
       hasPrediction: () => Boolean(currentPrediction),
       acceptPrediction,
       clearPrediction,
       dismissPrediction,
       runEnhance,
+      reconcileEnhance: reconcileEnhanceStateForSurface,
       cleanup: cleanupMount,
     };
 
@@ -3726,14 +6583,18 @@
       clearTimeout(autoNextTurnTimer);
       clearTimeout(predictDebounceTimer);
       clearTimeout(predictLoadingGraceTimer);
+      clearTimeout(recoverRetryTimer);
+      clearTimeout(submitVerifyTimer);
       if (predictAbort) {
         predictAbort.abort();
         predictAbort = null;
       }
-      if (enhanceAbort) {
-        enhanceAbort.abort();
-        enhanceAbort = null;
+      // NOTE: Do NOT abort module-level enhanceTasksByThreadKey here — background enhance survives surface remount!
+      if (activePopoverAnchor === settingsBtn) {
+        closePopover();
       }
+      enhanceTaskListeners.delete(onEnhanceTaskUpdated);
+      threadStateListeners.delete(onThreadStateUpdated);
       if (timelineObserver) {
         timelineObserver.disconnect();
         timelineObserver = null;
@@ -3753,13 +6614,27 @@
     }
     surface.__t3caCleanup = cleanupMount;
 
-    // Register with top-level window capture dispatcher
     mountedControllers.add(controllerRecord);
+
+    // Immediately reconcile any in-flight or ready background enhance task for this thread on mount
+    reconcileEnhanceStateForSurface({ settling: true, fromBackground: true });
 
     alertCloseBtn.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
       hideErrorCard();
+    });
+
+    alertLocalBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      settings = { ...settings, execEnvMode: "local_first", execSpecificEnvId: "" };
+      lastError = "";
+      clearAutoPredictCooldowns();
+      saveSettings(settings);
+      hideErrorCard();
+      syncButtonIndicators();
+      showToast("已切换为「本机优先」执行环境，可直接重试");
     });
 
     alertSwitchBtn.addEventListener("click", (e) => {
@@ -3790,12 +6665,52 @@
       }
     });
 
+    recoverApplyBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!activeRecoverTask) return;
+      const liveSnap = extractDraftWithReferences(getEditor(surface));
+      applyReadyEnhanceTask(activeRecoverTask, liveSnap, { fromBackground: true, forceOverwrite: true });
+    });
+
+    recoverCopyBtn.addEventListener("click", async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!activeRecoverTask) return;
+      const text = materializeTokensAsText(
+        activeRecoverTask.enhancedText,
+        (activeRecoverTask.referencesMeta || []).map((r) => ({
+          token: r.token,
+          label: r.label,
+          sourceText: r.sourceText,
+          node: { type: { name: r.isSecret ? "composer-secret" : "chip" }, isInline: r.isInline },
+        })),
+      );
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast("已复制后台增强结果");
+      } catch {
+        showToast("复制失败，请重试");
+      }
+    });
+
+    recoverDismissBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (activeRecoverTask) {
+        enhanceTasksByThreadKey.delete(activeRecoverTask.threadKey);
+      }
+      hideRecoverBar();
+    });
+
     undoBtn.addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
-      if (!lastOriginalSnapshot) return;
+      const tKey = getCurrentThreadKey();
+      const entry = undoHistoryByThreadKey.get(tKey);
+      if (!entry) return;
       const curEditor = getEditor(surface);
-      if (restoreOriginalSnapshot(curEditor, lastOriginalSnapshot)) {
+      if (restoreThreadUndoSnapshot(curEditor, entry)) {
         clearUndoState();
         showToast("已恢复原草稿");
       }
@@ -3839,13 +6754,40 @@
       { signal: mountAbort.signal },
     );
 
-    function recordUserSubmitIntent() {
-      submittedBaselineTurnKey = getLatestAssistantTurnKey(surface, location.href) || "__none__";
-      submittedHref = location.href;
+    let submitVerifyTimer = null;
+    function recordUserSubmitIntent({ verifySubmission = false } = {}) {
+      clearTimeout(submitVerifyTimer);
+      const curKey = getCurrentThreadKey();
+      const base = getLatestAssistantTurnKey(surface, location.href) || "__none__";
+      submittedBaselineTurnKey = base;
+      submittedThreadKey = curKey;
       submittedAt = Date.now();
+      generatingBaselineTurnKey = base;
+      generatingBaselineThreadKey = curKey;
+      waitingDomRetries = 0;
+      if (verifySubmission) {
+        // Non-submit Enter (e.g. selecting @mention / /command autocomplete item or newline inside code block):
+        // if 350ms later the thread is NOT generating and composer was NOT cleared, roll back the speculative baseline!
+        submitVerifyTimer = setTimeout(() => {
+          if (!surface.isConnected || getCurrentThreadKey() !== curKey) return;
+          const ed = getEditor(surface);
+          const st = resolveThreadStateForSurface(surface, location.href);
+          if (!isThreadGenerating(surface) && !isThreadStateRunning(st) && ed && !isEditorEmpty(ed)) {
+            if (submittedThreadKey === curKey) {
+              submittedBaselineTurnKey = null;
+              submittedThreadKey = "";
+              submittedAt = 0;
+            }
+            if (generatingBaselineThreadKey === curKey) {
+              generatingBaselineTurnKey = null;
+              generatingBaselineThreadKey = "";
+            }
+          }
+        }, 350);
+      }
     }
 
-    // Observe chat timeline & composer generation state (edge-triggered: generating true -> false)
+    // Observe chat timeline & composer generation state (edge-triggered fallback + authoritative hook support)
     const chatScope =
       surface.closest("[data-side-chat-pane]") ||
       surface.closest("[data-chat-column]") ||
@@ -3856,41 +6798,54 @@
           cleanupMount();
           return;
         }
-        if (location.href !== lastKnownHref) {
+        const curThreadKey = getCurrentThreadKey();
+        if (curThreadKey !== lastKnownThreadKey) {
           syncComposerEmptyState();
           return;
         }
         const curEditor = getEditor(surface);
-        // Ignore mutations inside our own injected UI or inside the composer editor text itself
         const relevant = mutations.some((m) => {
           const t = m.target;
           if (!(t instanceof Node)) return false;
-          if (group.contains(t) || inlineGhost.contains(t) || alertBox.contains(t)) return false;
+          if (group.contains(t) || inlineGhost.contains(t) || alertBox.contains(t) || recoverBar.contains(t)) {
+            return false;
+          }
           if (curEditor && curEditor.contains(t)) return false;
           return true;
         });
         if (!relevant) return;
 
-        // Yield immediately if native T3 prompt suggestion appeared before touching native placeholder visibility
-        if (hasNativePromptSuggestion(surface)) {
+        if (!ALWAYS_OVERRIDE_NATIVE_SUGGESTION && hasNativePromptSuggestion(surface)) {
           if (currentPredictionMode === "next_turn" && (currentPrediction || predictAbort)) {
             cancelActivePredict();
             clearPrediction();
           }
+          recordAutoPredictDiag(curThreadKey, { status: "native_takeover" });
           return;
         }
 
-        // Keep native placeholder suppressed if React recreated it while our next_turn ghost is visible
-        if (currentPrediction && currentPredictionMode === "next_turn" && isEditorEmpty(curEditor)) {
-          suppressNativePlaceholders(attachInlineGhostHost(curEditor));
+        if (currentPrediction && currentPredictionMode === "next_turn") {
+          if (isComposing || !isEditorEmpty(curEditor)) {
+            clearPrediction();
+          } else {
+            suppressNativePlaceholders(attachInlineGhostHost(curEditor));
+          }
         }
 
-        const nowGenerating = isThreadGenerating(surface);
+        const tState = resolveThreadStateForSurface(surface, location.href);
+        const nowGenerating = isThreadGenerating(surface) || isThreadStateRunning(tState);
         if (nowGenerating) {
-          // Ignore stale stop button still unmounting within 150ms of switching threads
           if (Date.now() - lastThreadSwitchAt < 150) return;
+          if (!wasGenerating || wasGeneratingThreadKey !== curThreadKey) {
+            const alreadyStreamingDom = Boolean(chatScope.querySelector('[data-timeline-row-kind="working"]'));
+            if (generatingBaselineThreadKey !== curThreadKey && !alreadyStreamingDom) {
+              generatingBaselineTurnKey = getLatestAssistantTurnKey(surface, location.href) || "__none__";
+              generatingBaselineThreadKey = curThreadKey;
+            }
+            waitingDomRetries = 0;
+          }
           wasGenerating = true;
-          wasGeneratingHref = location.href;
+          wasGeneratingThreadKey = curThreadKey;
           pendingTurnEnd = false;
           clearTimeout(autoNextTurnTimer);
           cancelActivePredict();
@@ -3900,37 +6855,33 @@
           return;
         }
 
-        // Edge transition: running -> idle on the same thread
-        if (wasGenerating && wasGeneratingHref === location.href) {
+        if (wasGenerating && wasGeneratingThreadKey === curThreadKey) {
           wasGenerating = false;
-          wasGeneratingHref = "";
+          wasGeneratingThreadKey = "";
           pendingTurnEnd = true;
           submittedBaselineTurnKey = null;
-          submittedHref = "";
-          scheduleAutoNextTurnPredict(700);
+          submittedThreadKey = "";
+          scheduleAutoNextTurnPredict(650);
           return;
         }
         wasGenerating = false;
-        wasGeneratingHref = "";
+        wasGeneratingThreadKey = "";
 
-        // Fast-reply fallback: if user submitted within 2 min on this thread and a brand new assistant turnKey appeared
-        // even before MutationObserver observed the stop button, treat it as a fresh turn-end edge.
         if (
           submittedBaselineTurnKey !== null &&
-          submittedHref === location.href &&
+          submittedThreadKey === curThreadKey &&
           Date.now() - submittedAt < 120_000
         ) {
           const curTurnKey = getLatestAssistantTurnKey(surface, location.href);
           if (curTurnKey && curTurnKey !== submittedBaselineTurnKey) {
             submittedBaselineTurnKey = null;
-            submittedHref = "";
+            submittedThreadKey = "";
             pendingTurnEnd = true;
-            scheduleAutoNextTurnPredict(700);
+            scheduleAutoNextTurnPredict(650);
             return;
           }
         }
 
-        // Otherwise only restore cached prediction for returning to a previously predicted turn (no quota burn)
         restoreCachedNextTurnIfAvailable();
       });
       timelineObserver.observe(chatScope, {
@@ -3954,6 +6905,7 @@
           return;
         }
         if (document.visibilityState === "visible") {
+          reconcileEnhanceStateForSurface({ settling: false, fromBackground: true });
           if (pendingTurnEnd) {
             scheduleAutoNextTurnPredict(450);
           } else {
@@ -3962,7 +6914,14 @@
         }
       };
       document.addEventListener("visibilitychange", onVisibilityChange, { signal: mountAbort.signal });
-      restoreCachedNextTurnIfAvailable();
+      const initialRestored = restoreCachedNextTurnIfAvailable();
+      if (!initialRestored && settings.autoPredictNextTurn) {
+        const initState = resolveThreadStateForSurface(surface, location.href);
+        if (initState && !isThreadStateRunning(initState) && isFreshCompletedRun(initState.latestRun)) {
+          pendingTurnEnd = true;
+          scheduleAutoNextTurnPredict(500);
+        }
+      }
     }
 
     const attachEditorObserver = (ed) => {
@@ -3980,7 +6939,9 @@
       "click",
       (e) => {
         const btn = e.target instanceof Element ? e.target.closest("button") : null;
-        if (!btn || group.contains(btn) || alertBox.contains(btn) || inlineGhost.contains(btn)) return;
+        if (!btn || group.contains(btn) || alertBox.contains(btn) || recoverBar.contains(btn) || inlineGhost.contains(btn)) {
+          return;
+        }
         if (
           btn.matches(
             '[data-chat-composer-transition-actions="true"], button[type="submit"], button[aria-label*="send" i], button[aria-label*="发送"]',
@@ -4000,10 +6961,50 @@
       (e) => {
         if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
           if (!isEditorEmpty(getEditor(surface))) {
-            recordUserSubmitIntent();
+            recordUserSubmitIntent({ verifySubmission: true });
           }
           setTimeout(syncComposerEmptyState, 40);
           setTimeout(syncComposerEmptyState, 200);
+        }
+      },
+      { capture: true, signal: mountAbort.signal },
+    );
+
+    surface.addEventListener(
+      "compositionstart",
+      () => {
+        isComposing = true;
+        clearTimeout(autoNextTurnTimer);
+        clearTimeout(predictDebounceTimer);
+        cancelActivePredict();
+        if (currentPrediction) clearPrediction();
+      },
+      { capture: true, signal: mountAbort.signal },
+    );
+
+    surface.addEventListener(
+      "compositionupdate",
+      () => {
+        isComposing = true;
+        if (currentPrediction) clearPrediction();
+      },
+      { capture: true, signal: mountAbort.signal },
+    );
+
+    surface.addEventListener(
+      "compositionend",
+      () => {
+        isComposing = false;
+        setTimeout(syncComposerEmptyState, 0);
+      },
+      { capture: true, signal: mountAbort.signal },
+    );
+
+    surface.addEventListener(
+      "beforeinput",
+      (e) => {
+        if (currentPrediction && currentPredictionMode === "next_turn" && !String(e.inputType || "").startsWith("delete")) {
+          clearPrediction();
         }
       },
       { capture: true, signal: mountAbort.signal },
@@ -4015,7 +7016,7 @@
         const curEditor = getEditor(surface);
         attachEditorObserver(curEditor);
         const curText = readPlainEditorText(curEditor);
-        if (currentPrediction && curText !== currentPredictionSource) {
+        if (currentPrediction && (currentPredictionMode === "next_turn" || curText !== currentPredictionSource)) {
           clearPrediction();
         }
         if (!isEditorEmpty(curEditor)) {
@@ -4026,7 +7027,7 @@
         }
         cancelActivePredict();
         clearTimeout(predictDebounceTimer);
-        if (settings.autoPredict && shouldTriggerAutoPredict(curEditor)) {
+        if (settings.autoPredict && !isComposing && shouldTriggerAutoPredict(curEditor)) {
           predictDebounceTimer = setTimeout(() => {
             void runPredict(false);
           }, settings.predictDebounceMs || 1200);
@@ -4066,14 +7067,52 @@
 
   if (globalThis.__T3CA_EXPORT_INTERNALS__ === true) {
     globalThis.__T3CA_INTERNALS__ = {
+      PREDICT_NEXT_TURN_TRIGGER,
+      PREDICT_SILENCE_SENTINEL,
       redactSensitiveText,
       stripCodeAndToolNoise,
+      detectUserLanguage,
+      extractAssistantEndingCue,
+      detectTurnSignals,
+      collectNextTurnContext,
+      buildPredictInstruction,
       parseEnhancedPrompt,
+      classifyPredictedIntent,
       parsePredictedIntent,
+      hasMultipleSentences,
       shortenEffortLabel,
       buildEffortSliderSteps,
+      pickLowestEffortOption,
       extractHttpCode,
       getAcceptKeyLabel,
+      parseRouteThreadRef,
+      resolveSurfaceThreadContext,
+      isEnvironmentOnline,
+      formatEnvLabel,
+      resolveExecutionEnvironment,
+      getEffectiveModelPrefs,
+      updateEffectiveModelPrefs,
+      resetEnvModelPrefs,
+      hasCustomEnvPrefs,
+      getProviderInventory,
+      resolveDesiredModelSelection,
+      withEnvironmentLock,
+      invokeT3Model,
+      isThreadStateRunning,
+      isFreshCompletedRun,
+      normalizeThreadStateSnapshot,
+      createBackgroundEnhanceTask,
+      getEnhanceTaskForThread,
+      cancelEnhanceTask,
+      decideEnhanceApplyAction,
+      rebindReferencesWithOriginalTokens,
+      saveUndoSnapshotForThread,
+      restoreThreadUndoSnapshot,
+      getEnhanceTaskCount: () => enhanceTasksByThreadKey.size,
+      getSettings: () => settings,
+      setSettings: (patch) => {
+        settings = { ...settings, ...patch };
+      },
       getProseMirrorView,
       isCursorAtEnd,
       extractDraftWithReferences,
@@ -4089,8 +7128,14 @@
       isThreadGenerating,
       hasNativePromptSuggestion,
       getLatestAssistantTurnKey,
+      isNewAssistantTurnReady,
       shouldAutoPredictNextTurn,
+      measureEditorTailOffset,
+      recordAutoPredictDiag,
+      getAutoPredictDiag,
+      formatAutoPredictDiagnostic,
       canAcceptPredictionOutsideSurface,
+      matchesAcceptKey,
     };
   }
 
